@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.scripts]
+lastro = "lastro.cli.main:main"
+
 [dependency-groups]
 dev = [
     "hypothesis>=6.112",

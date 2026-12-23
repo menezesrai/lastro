@@ -49,23 +49,43 @@ class _Packing:
     ):
         self.budget = budget
         self.hypotheses = hypotheses
+        self.unmatched_record_cost = unmatched_record_cost
         nodes = [_nodes(h) for h in hypotheses]
         degree = Counter(node for group in nodes for node in group)
         # High degree first keeps stars small. This affects search order only.
         bits = {node: 1 << i for i, (node, _) in enumerate(degree.most_common())}
         self.full = (1 << len(bits)) - 1
         self.masks: list[int] = []
+        self.free_masks: list[int] = []
         self.gains: list[int] = []
         self.incident: dict[int, list[int]] = defaultdict(list)
         for i, group in enumerate(nodes):
             _charge(budget, len(group))
-            self.masks.append(sum(bits[node] for node in group))
+            mask = sum(bits[node] for node in group)
+            self.masks.append(mask)
+            if hypotheses[i].cost_units == 0:
+                self.free_masks.append(mask)
             self.gains.append(len(group) * unmatched_record_cost - hypotheses[i].cost_units)
             for node in group:
                 self.incident[bits[node]].append(i)
+        # Try smaller zero-cost groups first, leaving larger groups available
+        # to cover gaps when an individual hypothesis is forced.
+        self.free_masks.sort(key=int.bit_count)
         self.memo = {0: 0}
 
     def best(self, available: int) -> int:
+        # A disjoint zero-cost cover attains the absolute savings bound.
+        # This certifies only the value. Each alternative still gets its own
+        # constrained optimum in possible(). A failed attempt proves nothing.
+        if available not in self.memo:
+            remaining = available
+            for mask in self.free_masks:
+                _charge(self.budget)
+                if remaining & mask == mask:
+                    remaining ^= mask
+                    if not remaining:
+                        self.memo[available] = available.bit_count() * self.unmatched_record_cost
+                        break
         stack: list[tuple[int, list[tuple[int, int]]]] = [(available, [])]
         while stack:
             state, moves = stack.pop()
@@ -89,6 +109,7 @@ class _Packing:
         # Constrain each edge in turn. The best completion witnesses whether
         # it occurs in ANY solution within epsilon, including ties with abstention.
         threshold = self.best(self.full) - epsilon
+        _charge(self.budget, len(self.masks))
         return {
             i
             for i, mask in enumerate(self.masks)
@@ -96,24 +117,63 @@ class _Packing:
         }
 
     def coverage_rivals(self, possible: set[int], epsilon: int) -> set[int]:
+        if len(possible) == len(self.masks):
+            return set()
         batches = [i for i in sorted(possible) if self.masks[i].bit_count() > 2]
+        # Each link replaces one supported batch with an overlapping smaller
+        # group. A single pair cannot justify dropping two independent matches.
+        links: list[tuple[int, int]] = []
+        pending: list[tuple[frozenset[int], frozenset[int]]] = []
+        targets: set[int] = set()
+        for batch in batches:
+            large = self.masks[batch]
+            for i, small in enumerate(self.masks):
+                _charge(self.budget)
+                if self.gains[i] < -epsilon or not large & small:
+                    continue
+                if small.bit_count() < large.bit_count():
+                    links.append((batch, i))
+                    if i not in possible:
+                        targets.add(i)
+                        pending.append((frozenset({batch}), frozenset({i})))
+
         threshold = self.best(self.full) - epsilon
         review: set[int] = set()
-        for i, alternative in enumerate(self.hypotheses):
-            if i in possible or self.gains[i] < -epsilon:
-                continue
-            # Can a smaller group replace just one supported batch, keeping
-            # every other match? Its only disadvantage may be fewer rows.
-            for j in batches:
-                _charge(self.budget)
-                a, b = self.masks[i], self.masks[j]
-                if not a & b or a.bit_count() >= b.bit_count():
-                    continue
-                if alternative.cost_units > self.hypotheses[j].cost_units + epsilon:
-                    continue
-                if self.gains[j] + self.best(self.full & ~(a | b)) >= threshold:
-                    review.add(i)
+        seen = set(pending)
+        while pending:
+            old, new = pending.pop()
+            _charge(self.budget, len(old) + len(new))
+            # Both selections are disjoint internally, so addition is union.
+            removed = sum(self.masks[j] for j in old)
+            added = sum(self.masks[i] for i in new)
+            gain = sum(self.gains[j] for j in old)
+            if gain + self.best(self.full ^ removed) < threshold:
+                continue  # These batches cannot coexist in a supported solution.
+            old_cost = sum(self.hypotheses[j].cost_units for j in old)
+            new_cost = sum(self.hypotheses[i].cost_units for i in new)
+            # Keep the same completion on both sides of the exchange. Apply
+            # epsilon once to the whole exchange, not once per replacement.
+            if new_cost <= old_cost + epsilon and (
+                gain + self.best(self.full & ~(removed | added)) >= threshold
+            ):
+                review.update(new - possible)
+                if len(review) == len(targets):
                     break
+            if len(old) == len(batches):
+                continue
+            for j, i in links:
+                _charge(self.budget)
+                large, small = self.masks[j], self.masks[i]
+                if removed & large or added & small:
+                    continue
+                # Only connected exchanges can share a cost comparison.
+                if not (removed & small or added & large):
+                    continue
+                _charge(self.budget, len(old) + len(new))
+                exchange = (old | {j}, new | {i})
+                if exchange not in seen:
+                    seen.add(exchange)
+                    pending.append(exchange)
         return review
 
 
@@ -241,21 +301,50 @@ class GlobalResolver:
         config: ReconciliationConfig,
         budget: SearchBudgetTracker,
     ) -> ComponentResolution:
-        optimum = optimize(component, candidates, config, budget, policy=self.policy)
         records = (*component.left_records, *component.right_records)
-        incident: dict[_Node, set[int]] = defaultdict(set)
-        for i, candidate in enumerate(candidates):
-            for node in _nodes(candidate):
-                incident[node].add(i)
-        relevant = sorted(optimum.possible_indices | optimum.coverage_rivals)
-
         groups = _Groups()
         conflicts: set[_Node] = set()
         for peers in _by_key(records).values():
             if _duplicated(peers):
-                conflicts.add(_node(peers[0]))
+                conflicts.update(_node(peer) for peer in peers)
                 for peer in peers[1:]:
                     groups.join(_node(peers[0]), _node(peer))
+
+        # Contradictory evidence must not displace a compatible match during
+        # optimization. Keep the original positions for review and audit.
+        keys = {_node(r): r.strong_key for r in records if r.strong_key is not None}
+        incident: dict[_Node, set[int]] = defaultdict(set)
+        eligible: list[int] = []
+        disputed: list[int] = []
+        partial: set[int] = set()
+        for i, candidate in enumerate(candidates):
+            nodes = _nodes(candidate)
+            for node in nodes:
+                incident[node].add(i)
+            if keys:
+                _charge(budget, len(nodes))
+                present = {keys[node] for node in nodes if node in keys}
+                if len(present) > 1 or not conflicts.isdisjoint(nodes):
+                    disputed.append(i)
+                    continue
+                if self.authoritative and present and any(node not in keys for node in nodes):
+                    partial.add(i)
+            eligible.append(i)
+
+        optimum = optimize(
+            component, [candidates[i] for i in eligible], config, budget, policy=self.policy
+        )
+        required = {eligible[i] for i in optimum.required_indices}
+        supported = {eligible[i] for i in optimum.possible_indices | optimum.coverage_rivals}
+        if disputed:
+            used = {node for i in supported for node in _nodes(candidates[i])}
+            for i in disputed:
+                nodes = _nodes(candidates[i])
+                _charge(budget, len(nodes))
+                if used.isdisjoint(nodes):
+                    conflicts.update(nodes)
+                    supported.add(i)
+        relevant = sorted(supported)
         for i in relevant:
             _connect(groups, candidates[i])
         by_group: dict[_Node, list[int]] = defaultdict(list)
@@ -270,15 +359,12 @@ class GlobalResolver:
                 residual[root[0]].append(root[1])
                 continue
             alternatives = by_group[root]
-            keys = {r.strong_key for r in members if self.authoritative or r.strong_key}
-            conflict = any(_node(r) in conflicts for r in members) or (
-                len(members) == 2 and len(keys) > 1
+            # Missing keys are not contradictory by themselves. With an
+            # authoritative source, partial evidence alone cannot confirm.
+            conflict = any(_node(r) in conflicts for r in members) or all(
+                i in partial for i in alternatives
             )
-            if (
-                not conflict
-                and len(alternatives) == 1
-                and alternatives[0] in optimum.required_indices
-            ):
+            if not conflict and len(alternatives) == 1 and alternatives[0] in required:
                 rivals = set().union(*(incident[_node(r)] for r in members))
                 confirmed.append(_decision(candidates[alternatives[0]], len(rivals) - 1))
             else:

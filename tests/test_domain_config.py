@@ -59,6 +59,34 @@ class TestDateWindowAndTolerance:
             DateWindowPolicy(timezone_name="../etc/passwd")
         with pytest.raises(ConfigurationError):
             DateWindowPolicy(timezone_name="Bad Timezone!")
+        with pytest.raises(ConfigurationError):
+            DateWindowPolicy(timezone_name="NotAReal/Zone")
+
+    def test_date_window_rejects_unknown_zone_even_without_tzdata(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from zoneinfo import ZoneInfoNotFoundError
+
+        import lastro.domain.config as config_mod
+
+        def fail_zoneinfo(name: str) -> object:
+            raise ZoneInfoNotFoundError(name)
+
+        monkeypatch.setattr(config_mod, "available_timezones", lambda: set())
+        monkeypatch.setattr(config_mod, "ZoneInfo", fail_zoneinfo)
+
+        # Supported fixed-offset fallbacks remain valid
+        assert DateWindowPolicy(timezone_name="UTC").timezone_name == "UTC"
+        assert (
+            DateWindowPolicy(timezone_name="America/Sao_Paulo").timezone_name
+            == "America/Sao_Paulo"
+        )
+        assert DateWindowPolicy(timezone_name="UTC-03:00").timezone_name == "UTC-03:00"
+
+        # Fake or unsupported zones fail deterministically with ConfigurationError
+        with pytest.raises(ConfigurationError) as exc_info:
+            DateWindowPolicy(timezone_name="NotAReal/Zone")
+        assert exc_info.value.code == "TIMEZONE_DATA_UNAVAILABLE"
 
     def test_tolerance_policy_forbids_cross_currency_in_v1(self) -> None:
         tol = TolerancePolicy(max_residual_minor=5, tie_epsilon=10)

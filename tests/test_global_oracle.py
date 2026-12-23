@@ -163,3 +163,28 @@ def test_independent_second_match_protects_the_global_choice() -> None:
     candidates = _candidates([("0", "0", 0), ("12", "0", 0), ("0", "1", 0)])
     result = _compare(_component("012", "01"), candidates, 0)
     assert {d.rule_name for d in result.confirmed} == {"rule-1", "rule-2"}
+
+
+def test_connected_three_batch_exchange_spends_epsilon_only_once() -> None:
+    component = _component("01234567", "abcd")
+    edges = [
+        ("01", "a", 10),
+        ("23", "b", 10),
+        ("45", "c", 10),
+        ("0", "b", 11),
+        ("2", "c", 11),
+        ("4", "a", 11),
+        ("6", "d", 0),
+        ("6", "a", 0),  # A bridge to another match that must remain intact.
+    ]
+    candidates = _candidates(edges)
+    for order in (candidates, candidates[::-1]):
+        strict = _compare(component, order, 2)
+        assert len(strict.confirmed) == 4 and not strict.ambiguous
+        inclusive = _compare(component, order, 3)
+        (decision,) = inclusive.confirmed
+        assert decision.rule_name == "rule-6"
+        assert inclusive.unmatched_left_ids == ("7",)
+        (case,) = inclusive.ambiguous
+        assert case.kind is AmbiguityKind.COMPETING_HYPOTHESES
+        assert set(case.hypotheses) == set(candidates[:6])

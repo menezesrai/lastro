@@ -205,13 +205,19 @@ class CsvLoadOptions:
 
 def _validate_encoding_name(name: str) -> None:
     try:
-        codecs.lookup(name)
+        codec_info = codecs.lookup(name)
     except LookupError as exc:
         raise ConfigurationError(
             "Unknown text encoding configured for CSV loader",
-            code="UNKNOWN_ENCODING",
+            code="INVALID_ENCODING",
             safe_context={"field": "encoding"},
         ) from exc
+    if not getattr(codec_info, "_is_text_encoding", True):
+        raise ConfigurationError(
+            "Configured encoding is not a text encoding",
+            code="INVALID_ENCODING",
+            safe_context={"field": "encoding"},
+        )
 
 
 def _stream_hash_and_check_file(
@@ -276,7 +282,14 @@ def _select_valid_encoding(
 ) -> str:
     """Select the first configured encoding that decodes the full file strictly in streaming."""
     for enc in encodings:
-        decoder = codecs.getincrementaldecoder(enc)(errors="strict")
+        try:
+            decoder = codecs.getincrementaldecoder(enc)(errors="strict")
+        except LookupError as exc:
+            raise ConfigurationError(
+                "Unknown text encoding configured for CSV loader",
+                code="INVALID_ENCODING",
+                safe_context={"field": "encoding"},
+            ) from exc
         try:
             with resolved_path.open("rb") as handle:
                 while True:
@@ -285,7 +298,7 @@ def _select_valid_encoding(
                         decoder.decode(b"", final=True)
                         return enc
                     decoder.decode(chunk, final=False)
-        except UnicodeDecodeError:
+        except UnicodeError:
             continue
         except OSError as exc:
             raise InputSecurityError(
@@ -522,7 +535,13 @@ class CsvRecordLoader:
                 )
         except LastroError:
             raise
-        except UnicodeDecodeError as exc:
+        except LookupError as exc:
+            raise ConfigurationError(
+                "Unknown text encoding configured for CSV loader",
+                code="INVALID_ENCODING",
+                safe_context={"field": "encoding"},
+            ) from exc
+        except UnicodeError as exc:
             raise InputSecurityError(
                 "CSV input failed strict decoding",
                 code="CSV_DECODE_ERROR",

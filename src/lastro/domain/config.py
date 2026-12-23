@@ -14,6 +14,40 @@ from lastro.domain.errors import ConfigurationError
 from lastro.domain.money import FeeCalculationOrder, FeeRule, RoundingMode
 
 _IANA_TZ_RE = re.compile(r"^[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-]+)*$")
+_FIXED_OFFSET_TZ_RE = re.compile(r"^(?:UTC)?([+-])(\d{2}):?(\d{2})$")
+_ETC_GMT_TZ_RE = re.compile(r"^Etc/GMT([+-])(\d{1,2})$")
+
+# Non-DST IANA zones supported via deterministic fixed-offset fallback when tzdata is absent.
+_FIXED_OFFSET_FALLBACK_TIMEZONES: frozenset[str] = frozenset(
+    {
+        "UTC",
+        "Etc/UTC",
+        "Etc/GMT",
+        "America/Sao_Paulo",
+        "America/Fortaleza",
+        "America/Recife",
+        "America/Bahia",
+        "America/Belem",
+        "America/Araguaina",
+        "America/Maceio",
+        "America/Santarem",
+        "America/Manaus",
+        "America/Cuiaba",
+        "America/Porto_Velho",
+        "America/Boa_Vista",
+        "America/Campo_Grande",
+        "America/Rio_Branco",
+        "America/Eirunepe",
+        "America/Noronha",
+        "America/Argentina/Buenos_Aires",
+        "America/Montevideo",
+        "America/Bogota",
+        "America/Lima",
+        "Asia/Tokyo",
+        "Asia/Singapore",
+        "Asia/Shanghai",
+    }
+)
 
 
 class CalendarMode(StrEnum):
@@ -25,26 +59,54 @@ class CalendarMode(StrEnum):
 
 def _validate_timezone_name(timezone_name: str) -> None:
     require_non_empty_str(timezone_name, "timezone_name", use_config_error=True)
+    if timezone_name in {"UTC", "Etc/UTC", "Etc/GMT", "Z"}:
+        return
+
+    fixed_match = _FIXED_OFFSET_TZ_RE.match(timezone_name)
+    if fixed_match is not None:
+        _, hh_str, mm_str = fixed_match.groups()
+        if int(hh_str) > 23 or int(mm_str) > 59:
+            raise ConfigurationError(
+                "Fixed timezone offset is out of valid range",
+                code="INVALID_TIMEZONE",
+                safe_context={"field": "timezone_name"},
+            )
+        return
+
+    etc_match = _ETC_GMT_TZ_RE.match(timezone_name)
+    if etc_match is not None:
+        _, hh_str = etc_match.groups()
+        if int(hh_str) > 14:
+            raise ConfigurationError(
+                "Etc/GMT offset is out of valid range",
+                code="INVALID_TIMEZONE",
+                safe_context={"field": "timezone_name"},
+            )
+        return
+
     if ".." in timezone_name or _IANA_TZ_RE.match(timezone_name) is None:
         raise ConfigurationError(
             "timezone_name is not a valid IANA timezone identifier",
             code="INVALID_TIMEZONE",
             safe_context={"field": "timezone_name"},
         )
-    if timezone_name == "UTC":
-        return
 
     try:
         ZoneInfo(timezone_name)
     except ZoneInfoNotFoundError as exc:
-        # On Windows without tzdata installed, available_timezones() is empty.
-        # Only reject unknown names when a local IANA tz database is available.
         if available_timezones():
             raise ConfigurationError(
                 "Unknown IANA timezone identifier",
                 code="UNKNOWN_TIMEZONE",
                 safe_context={"field": "timezone_name"},
             ) from exc
+        if timezone_name in _FIXED_OFFSET_FALLBACK_TIMEZONES:
+            return
+        raise ConfigurationError(
+            "IANA timezone database is unavailable and timezone is not in fixed-offset fallbacks",
+            code="TIMEZONE_DATA_UNAVAILABLE",
+            safe_context={"field": "timezone_name"},
+        ) from exc
 
 
 @dataclass(frozen=True, slots=True)

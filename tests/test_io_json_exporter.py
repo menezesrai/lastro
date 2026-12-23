@@ -285,6 +285,35 @@ class TestJsonResultExporter:
         assert "[CPF]" in rendered
         assert "[EMAIL]" in rendered
 
+    def test_quarantine_source_name_always_redacts_pii(self, tmp_path: Path) -> None:
+        email = "joao.silva@empresa.example"
+        cpf = "987.654.321-09"
+        quarantined = (
+            QuarantineRecord(
+                side=Side.LEFT,
+                source_name=f"extrato_{email}_{cpf}.csv",
+                row_number=4,
+                error_code="INVALID_AMOUNT_FORMAT",
+                field_name=f"col_{email}",
+                record_id=f"rec_{cpf}",
+                raw_fingerprint_sha256="e" * 64,
+            ),
+        )
+        result = _sample_result(quarantined=quarantined)
+        # Default redact_descriptions=False must still redact PII in quarantine metadata
+        exporter = JsonResultExporter(base_dir=tmp_path)
+        out_path = exporter.export(result, tmp_path / "quarantine_redacted.json")
+        rendered = out_path.read_text(encoding="utf-8")
+
+        assert email not in rendered
+        assert cpf not in rendered
+        parsed = json.loads(rendered)
+        q_item = parsed["quarantined"][0]
+        assert "[EMAIL]" in q_item["source_name"]
+        assert "[CPF]" in q_item["source_name"]
+        assert "[EMAIL]" in q_item["field_name"]
+        assert "[CPF]" in q_item["record_id"]
+
     def test_utf8_preservation_and_symlink_rejection(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

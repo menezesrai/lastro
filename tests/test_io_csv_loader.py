@@ -259,6 +259,45 @@ class TestCsvStrictAndQuarantineBehavior:
             assert "123.456.789-01" not in q_repr
             assert "alice@example.com" not in q_repr
 
+    def test_huge_amount_cell_fails_cleanly_in_strict_and_quarantines_in_permissive(
+        self, tmp_path: Path
+    ) -> None:
+        huge_amount = "9" * 5_000
+        csv_path = _write_csv(
+            tmp_path / "huge_amount.csv",
+            f"booking_date,amount\n2026-01-05,{huge_amount}\n2026-01-06,100.00\n",
+        )
+        strict_opts = CsvLoadOptions(
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.ISO,
+            date_mode=DateFormatMode.ISO,
+            strict=True,
+            base_dir=tmp_path,
+        )
+        with pytest.raises(InputSecurityError) as strict_exc:
+            CsvRecordLoader(strict_opts).load(
+                csv_path, side=Side.LEFT, config=ReconciliationConfig()
+            )
+        assert strict_exc.value.code == "AMOUNT_OUT_OF_RANGE"
+        assert "99999999" not in str(strict_exc.value)
+
+        permissive_opts = CsvLoadOptions(
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.ISO,
+            date_mode=DateFormatMode.ISO,
+            strict=False,
+            base_dir=tmp_path,
+        )
+        out = CsvRecordLoader(permissive_opts).load(
+            csv_path, side=Side.LEFT, config=ReconciliationConfig()
+        )
+        assert len(out.records) == 1
+        assert out.records[0].money == Money(10_000, BRL)
+        assert len(out.quarantined) == 1
+        assert out.quarantined[0].row_number == 2
+        assert out.quarantined[0].error_code == "AMOUNT_OUT_OF_RANGE"
+        assert out.quarantined[0].field_name == "amount"
+
 
 class TestCsvSecurityAndStructuralControls:
     def test_enforces_file_size_and_row_count_budgets(self, tmp_path: Path) -> None:
@@ -403,6 +442,31 @@ class TestCsvSecurityAndStructuralControls:
         with pytest.raises(ConfigurationError) as exc_info:
             CsvLoadOptions()
         assert exc_info.value.code == "MISSING_CURRENCY_SOURCE"
+
+    def test_utf8_read_as_utf16_raises_csv_decode_error_and_unknown_encoding_raises_config_error(
+        self, tmp_path: Path
+    ) -> None:
+        utf8_csv = _write_csv(
+            tmp_path / "utf8.csv",
+            "booking_date,amount\n2026-03-15,100.00\n",
+            encoding="utf-8",
+        )
+        utf16_opts = CsvLoadOptions(
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.ISO,
+            date_mode=DateFormatMode.ISO,
+            encoding="utf-16",
+            base_dir=tmp_path,
+        )
+        with pytest.raises(InputSecurityError) as dec_exc:
+            CsvRecordLoader(utf16_opts).load(
+                utf8_csv, side=Side.LEFT, config=ReconciliationConfig()
+            )
+        assert dec_exc.value.code == "CSV_DECODE_ERROR"
+
+        with pytest.raises(ConfigurationError) as enc_exc:
+            CsvLoadOptions(default_currency=BRL, encoding="utf-999")
+        assert enc_exc.value.code == "INVALID_ENCODING"
 
     def test_blank_row_policy_and_header_only_csv(self, tmp_path: Path) -> None:
         cfg = ReconciliationConfig()

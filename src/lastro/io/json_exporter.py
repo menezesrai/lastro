@@ -157,15 +157,27 @@ def _serialize_unmatched(
     }
 
 
+def _redact_always(text: str) -> str:
+    if not text:
+        return ""
+    return redact_text(text, max_len=max(120, len(text)))
+
+
+def _redact_optional(text: str | None) -> str | None:
+    if text is None:
+        return None
+    return _redact_always(text)
+
+
 def _serialize_quarantined(record: QuarantineRecord) -> dict[str, JsonValue]:
     return {
-        "error_code": record.error_code,
-        "field_name": record.field_name,
+        "error_code": _redact_always(record.error_code),
+        "field_name": _redact_optional(record.field_name),
         "raw_fingerprint_sha256": record.raw_fingerprint_sha256,
-        "record_id": record.record_id,
+        "record_id": _redact_optional(record.record_id),
         "row_number": record.row_number,
         "side": record.side.value,
-        "source_name": record.source_name,
+        "source_name": _redact_always(record.source_name),
     }
 
 
@@ -216,7 +228,13 @@ class JsonResultExporter:
         )
         sorted_quarantined = sorted(
             result.quarantined,
-            key=lambda q: (q.side.value, q.source_name, q.row_number, q.error_code),
+            key=lambda q: (
+                q.side.value,
+                _redact_always(q.source_name),
+                q.row_number,
+                q.error_code,
+                q.raw_fingerprint_sha256,
+            ),
         )
 
         confirmed_list: list[JsonValue] = [

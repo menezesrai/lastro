@@ -6,15 +6,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from lastro.domain.config import ReconciliationConfig
-from lastro.domain.decisions import (
-    CandidateHypothesis,
-    MatchDecision,
-    UnmatchedReasonCode,
-    UnmatchedRecord,
-)
-from lastro.domain.records import CanonicalRecord
+from lastro.domain.decisions import CandidateHypothesis
 from lastro.engine.batches import BatchCandidateGenerator
 from lastro.engine.exact import _Blocker, _by_key, _duplicated
+from lastro.engine.global_diagnostics import GlobalDiagnostics
 from lastro.engine.global_resolution import GlobalResolver
 from lastro.engine.pairwise import (
     DEFAULT_COST_POLICY,
@@ -77,41 +72,20 @@ class _JointGenerator:
                         if h.left_ids[0] not in left and h.right_ids[0] not in right
                     ),
                 )
-                component = BlockingComponent(
-                    component.component_id,
-                    tuple(r for r in component.left_records if r.record_id not in left),
-                    tuple(r for r in component.right_records if r.record_id not in right),
-                )
+        if self.trusted and config.enable_strong_key_fast_path:
+            # The source excludes keyed rows from batches even when the
+            # corresponding pair is absent, out of window or in another currency.
+            if not budget.consume_node(component.size):
+                return ()
+            component = BlockingComponent(
+                component.component_id,
+                tuple(r for r in component.left_records if r.strong_key is None),
+                tuple(r for r in component.right_records if r.strong_key is None),
+            )
         batches = BatchCandidateGenerator(self.policy).generate(component, config, budget)
         if budget.is_interrupted():
             return ()
         return (*pairs, *batches)
-
-
-class _Diagnostics:
-    def diagnose(
-        self,
-        unmatched_left: Sequence[CanonicalRecord],
-        unmatched_right: Sequence[CanonicalRecord],
-        all_left: Sequence[CanonicalRecord],
-        all_right: Sequence[CanonicalRecord],
-        confirmed: Sequence[MatchDecision],
-        config: ReconciliationConfig,
-    ) -> Sequence[UnmatchedRecord]:
-        # This port does not see discarded candidates. In particular, an
-        # admissible but expensive match must not be called out of tolerance.
-        return tuple(
-            UnmatchedRecord(
-                r.record_id,
-                r.side,
-                UnmatchedReasonCode.UNSPECIFIED
-                if peers
-                else UnmatchedReasonCode.NO_CANDIDATE_IN_WINDOW,
-                "No supported assignment after global arbitration.",
-            )
-            for rows, peers in ((unmatched_left, all_right), (unmatched_right, all_left))
-            for r in rows
-        )
 
 
 def global_pipeline(
@@ -150,7 +124,7 @@ def global_pipeline(
         blocker=_Blocker(trusted),
         candidate_generator=_JointGenerator(pairwise, policy, trusted),
         resolver=GlobalResolver(strong_keys_authoritative=strong_keys_authoritative, policy=policy),
-        diagnostics=_Diagnostics(),
+        diagnostics=GlobalDiagnostics(policy),
         clock_ns=clock_ns,
         engine_version=f"{_DEFAULT_ENGINE_VERSION}+global.{source}.{policy.fingerprint()}",
     )

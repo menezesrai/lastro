@@ -22,6 +22,9 @@ from lastro.domain.errors import ConfigurationError, CurrencyMismatchError, Inpu
 from lastro.domain.money import CurrencyCode, Money
 from lastro.domain.records import CanonicalRecord, Side
 
+MAX_MONEY_INPUT_CHARS = 128
+MAX_MONEY_DIGITS = 30
+
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _WHITESPACE_RUN_RE = re.compile(r"\s+")
 _SPECIAL_NON_FINITE_RE = re.compile(r"^[+-]?(?:nan|inf|infinity)$", re.IGNORECASE)
@@ -499,6 +502,13 @@ def parse_money(
         else require_strict_int(decimal_places, "decimal_places", minimum=0, maximum=6)
     )
 
+    if len(raw) > MAX_MONEY_INPUT_CHARS:
+        raise InputSecurityError(
+            "Monetary amount input exceeds maximum allowed length",
+            code="AMOUNT_OUT_OF_RANGE",
+            safe_context={"max_input_chars": MAX_MONEY_INPUT_CHARS},
+        )
+
     if _CONTROL_CHAR_RE.search(raw) is not None:
         raise InputSecurityError(
             "Monetary amount contains forbidden control characters",
@@ -552,6 +562,11 @@ def parse_money(
     while text.startswith(("-", "+")):
         sign_events.append(-1 if text[0] == "-" else 1)
         text = text[1:].strip()
+
+    # 5b. Trailing +/- sign after trailing currency/marker: 100,00 BRL- or 450,00-
+    while text.endswith(("-", "+")):
+        sign_events.append(-1 if text[-1] == "-" else 1)
+        text = text[:-1].strip()
 
     # 6. Trailing D/C marker and trailing currency symbol/code (in either order)
     text, trailing_dc = _extract_trailing_dc(text)
@@ -629,6 +644,13 @@ def parse_money(
         )
 
     int_part, frac_part = _split_unsigned_number(text, convention, expected_scale)
+
+    if len(int_part) > MAX_MONEY_DIGITS:
+        raise InputSecurityError(
+            "Monetary amount exceeds maximum allowed digit count",
+            code="AMOUNT_OUT_OF_RANGE",
+            safe_context={"max_digits": MAX_MONEY_DIGITS},
+        )
 
     if len(frac_part) > expected_scale:
         raise InputSecurityError(
@@ -744,7 +766,8 @@ def resolve_timezone(
 def _parse_iso_timestamp(
     text: str,
     *,
-    target_tz: tzinfo,
+    timezone_name: str,
+    tz_offset: timezone | None,
     allow_naive_timestamp: bool,
 ) -> date:
     match = _ISO_TIMESTAMP_RE.match(text)
@@ -766,22 +789,25 @@ def _parse_iso_timestamp(
         padded = (frac_s + "000000")[:6]
         microsecond = int(padded)
 
-    tz_parsed: tzinfo
+    tz_parsed: tzinfo | None
+    target_tz: tzinfo | None = None
     if offset_s is None:
-        tz_parsed = target_tz
-    elif offset_s.upper() == "Z":
-        tz_parsed = UTC
+        tz_parsed = None
     else:
-        sign = -1 if offset_s[0] == "-" else 1
-        digits = offset_s[1:].replace(":", "")
-        off_hours = int(digits[:2])
-        off_minutes = int(digits[2:4])
-        if off_hours > 23 or off_minutes > 59:
-            raise InputSecurityError(
-                "Timestamp timezone offset is out of range",
-                code="INVALID_DATE_FORMAT",
-            )
-        tz_parsed = timezone(sign * timedelta(hours=off_hours, minutes=off_minutes))
+        target_tz = resolve_timezone(timezone_name, tz_offset=tz_offset)
+        if offset_s.upper() == "Z":
+            tz_parsed = UTC
+        else:
+            sign = -1 if offset_s[0] == "-" else 1
+            digits = offset_s[1:].replace(":", "")
+            off_hours = int(digits[:2])
+            off_minutes = int(digits[2:4])
+            if off_hours > 23 or off_minutes > 59:
+                raise InputSecurityError(
+                    "Timestamp timezone offset is out of range",
+                    code="INVALID_DATE_FORMAT",
+                )
+            tz_parsed = timezone(sign * timedelta(hours=off_hours, minutes=off_minutes))
 
     try:
         dt = datetime(
@@ -800,7 +826,28 @@ def _parse_iso_timestamp(
             code="INVALID_DATE_VALUE",
         ) from exc
 
-    return dt.astimezone(target_tz).date()
+    if target_tz is not None:
+        return dt.astimezone(target_tz).date()
+    return dt.date()
+
+
+def _validate_timezone_arg_syntax(
+    timezone_name: str,
+    tz_offset: timezone | None,
+) -> None:
+    if tz_offset is not None:
+        if not isinstance(tz_offset, timezone):
+            raise TypeError(
+                f"tz_offset must be datetime.timezone | None, got {type(tz_offset).__name__}"
+            )
+        return
+    require_non_empty_str(timezone_name, "timezone_name", use_config_error=True)
+    if _CONTROL_CHAR_RE.search(timezone_name) is not None or ".." in timezone_name:
+        raise ConfigurationError(
+            "timezone_name contains forbidden characters",
+            code="INVALID_TIMEZONE",
+            safe_context={"field": "timezone_name"},
+        )
 
 
 def _validate_custom_date_format(fmt: str) -> None:
@@ -841,7 +888,7 @@ def parse_date(
     if not text:
         raise InputSecurityError("Date value is empty", code="EMPTY_DATE")
 
-    target_tz = resolve_timezone(timezone_name, tz_offset=tz_offset)
+    _validate_timezone_arg_syntax(timezone_name, tz_offset)
 
     if custom_format is not None:
         _validate_custom_date_format(custom_format)
@@ -860,6 +907,7 @@ def parse_date(
                 code="INVALID_DATE_FORMAT",
             ) from exc
         if parsed_dt.tzinfo is not None:
+            target_tz = resolve_timezone(timezone_name, tz_offset=tz_offset)
             return parsed_dt.astimezone(target_tz).date()
         return parsed_dt.date()
 
@@ -878,7 +926,8 @@ def parse_date(
         if _ISO_TIMESTAMP_RE.match(text) is not None:
             return _parse_iso_timestamp(
                 text,
-                target_tz=target_tz,
+                timezone_name=timezone_name,
+                tz_offset=tz_offset,
                 allow_naive_timestamp=allow_naive_timestamp,
             )
 
@@ -1113,6 +1162,8 @@ class DefaultRecordNormalizer:
 
 
 __all__ = [
+    "MAX_MONEY_DIGITS",
+    "MAX_MONEY_INPUT_CHARS",
     "DateFormatMode",
     "DecimalConvention",
     "DefaultRecordNormalizer",

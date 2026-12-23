@@ -92,6 +92,9 @@ class TestParseMoney:
             ("R$ (10,50)", -1_050),
             ("10,50 BRL", 1_050),
             ("BRL 10,50", 1_050),
+            ("100,00- BRL", -10_000),
+            ("100,00 BRL-", -10_000),
+            ("100,00 BRL+", 10_000),
             ("100,00 D", -10_000),
             ("100,00 C", 10_000),
             ("100,00D", -10_000),
@@ -180,6 +183,10 @@ class TestParseMoney:
             "+-450,00",
             "((450,00))",
             "450,00- D",
+            "-100,00 BRL-",
+            "(100,00) BRL-",
+            "+100,00 BRL-",
+            "100,00- BRL-",
         ],
     )
     def test_rejects_conflicting_signs(self, conflicting: str) -> None:
@@ -300,6 +307,29 @@ class TestParseMoney:
             assert "alice@example.com" not in text
             assert "99999999" not in text
 
+    def test_rejects_huge_and_overlong_monetary_amounts_without_leaking_digits(self) -> None:
+        huge = "9" * 5_000
+        with pytest.raises(InputSecurityError) as huge_exc:
+            parse_money(huge, currency=BRL, convention=DecimalConvention.ISO)
+        assert huge_exc.value.code == "AMOUNT_OUT_OF_RANGE"
+        for text in (
+            huge_exc.value.message,
+            str(huge_exc.value),
+            repr(huge_exc.value),
+            repr(huge_exc.value.safe_context),
+        ):
+            assert "99999999" not in text
+
+        over_digits = "9" * 31
+        with pytest.raises(InputSecurityError) as digits_exc:
+            parse_money(over_digits, currency=BRL, convention=DecimalConvention.ISO)
+        assert digits_exc.value.code == "AMOUNT_OUT_OF_RANGE"
+        assert "99999999" not in str(digits_exc.value)
+
+        # Exact boundary of 30 integer digits remains supported
+        max_ok = parse_money("9" * 30, currency=BRL, convention=DecimalConvention.ISO)
+        assert max_ok == Money(int("9" * 30) * 100, BRL)
+
     @given(st.integers(min_value=-10**15, max_value=10**15))
     def test_hypothesis_roundtrip_br(self, amount_minor: int) -> None:
         formatted = _format_grouped(amount_minor, thousands_sep=".", decimal_sep=",")
@@ -374,6 +404,40 @@ class TestParseDateAndTimezone:
 
         assert resolve_timezone("UTC-03:00") == timezone(timedelta(hours=-3))
         assert resolve_timezone("Etc/GMT+3") == timezone(timedelta(hours=-3))
+
+    def test_pure_calendar_dates_do_not_require_tzdata_while_offsets_still_resolve_timezone(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from zoneinfo import ZoneInfoNotFoundError
+
+        import lastro.io.normalizer as norm_mod
+
+        def fail_zoneinfo(name: str) -> object:
+            raise ZoneInfoNotFoundError(name)
+
+        monkeypatch.setattr(norm_mod, "available_timezones", lambda: set())
+        monkeypatch.setattr(norm_mod, "ZoneInfo", fail_zoneinfo)
+
+        # Pure calendar dates require no timezone conversion and succeed without tzdata
+        assert parse_date("2026-01-05", timezone_name="Europe/London") == date(2026, 1, 5)
+        assert (
+            parse_date("05/01/2026", mode=DateFormatMode.BR, timezone_name="Europe/London")
+            == date(2026, 1, 5)
+        )
+        assert (
+            parse_date("20260105", custom_format="%Y%m%d", timezone_name="Europe/London")
+            == date(2026, 1, 5)
+        )
+
+        # Offset timestamps still convert via fixed-offset fallback for America/Sao_Paulo
+        assert parse_date(
+            "2026-03-16T02:30:00Z", timezone_name="America/Sao_Paulo"
+        ) == date(2026, 3, 15)
+
+        # Offset timestamps targeting an unavailable DST zone without tzdata fail cleanly
+        with pytest.raises(ConfigurationError) as exc_info:
+            parse_date("2026-03-16T02:30:00Z", timezone_name="Europe/London")
+        assert exc_info.value.code == "TIMEZONE_DATA_UNAVAILABLE"
 
 
 class TestTextNormalizationAndIdentity:

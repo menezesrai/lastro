@@ -10,6 +10,7 @@ from lastro import (
     AmbiguityKind,
     CanonicalRecord,
     CurrencyCode,
+    DateWindowPolicy,
     FeeRule,
     MatchCardinality,
     Money,
@@ -18,8 +19,14 @@ from lastro import (
     Side,
     TolerancePolicy,
 )
+from lastro.bench.oracle import exhaustive_oracle
 from lastro.engine import PairwiseCandidateGenerator, PairwiseCostPolicy, global_pipeline
+from lastro.engine.batches import BatchCandidateGenerator
+from lastro.engine.global_resolution import optimize
+from lastro.engine.pipeline import _hypothesis_sort_key
 from lastro.io.json_exporter import JsonResultExporter
+from lastro.ports.matching import BlockingComponent
+from lastro.security.limits import SearchBudgetTracker
 
 L, R = Side.LEFT, Side.RIGHT
 CFG = ReconciliationConfig()
@@ -152,6 +159,97 @@ def test_tie_epsilon_is_inclusive_for_real_date_costs() -> None:
     assert [h.cost_units for h in case.hypotheses] == [0, 10]
     cfg = replace(CFG, tolerance=TolerancePolicy(tie_epsilon=9))
     assert pipeline.run(left, right, cfg).confirmed[0].left_ids == ("a",)
+
+
+def test_zero_cost_cover_preserves_all_competing_batches_under_default_budget() -> None:
+    amounts = [10_000 + i * 1000 for i in range(17)]
+    left = [_row(L, str(i), x) for i, x in enumerate(amounts)]
+    right = [_row(R, str(i), x) for i, x in enumerate(amounts)]
+    pipeline = global_pipeline()
+    result = pipeline.run(left, right, CFG)
+    assert result == pipeline.run(left[::-1], right[::-1], CFG)
+    assert not result.unmatched
+    # Each a + b = c can replace three pairs by the two mirrored batches.
+    # The four amounts outside every such equality remain mandatory.
+    assert {(d.left_ids, d.right_ids) for d in result.confirmed} == {
+        ((str(i),), (str(i),)) for i in (7, 8, 9, 10)
+    }
+    (case,) = result.ambiguous
+    assert case.kind is AmbiguityKind.COMPETING_HYPOTHESES
+    assert len(case.hypotheses) == 37
+    assert all(h.cost_units == 0 and h.evidence for h in case.hypotheses)
+    assert sum(h.cardinality is MatchCardinality.ONE_TO_ONE for h in case.hypotheses) == 13
+
+
+def _bridge(mirror: bool = False) -> BlockingComponent:
+    left = (("a", 6000, 1), ("b", 4000, 0), ("c", 10000, 1))
+    right = (("x", 10000, 1), ("y", 6000, 1), ("z", 4000, 2))
+    if mirror:
+        left, right = right, left
+    return BlockingComponent(
+        "bridge",
+        tuple(_row(L, rid, x, 2 - day if mirror else day) for rid, x, day in left),
+        tuple(_row(R, rid, x, 2 - day if mirror else day) for rid, x, day in right),
+    )
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_crossed_pairs_require_joint_review_without_disturbing_an_independent_pair(
+    mirror: bool,
+) -> None:
+    cfg = replace(CFG, window=DateWindowPolicy(0, 1))
+    component = _bridge(mirror)
+    left = (*component.left_records, _row(L, "other", 80000, 1))
+    right = (*component.right_records, _row(R, "other", 80000, 1))
+    pipeline = global_pipeline()
+    result = pipeline.run(left, right, cfg)
+    assert result == pipeline.run(left[::-1], right[1:] + right[:1], cfg)
+    assert not result.unmatched
+    (decision,) = result.confirmed
+    assert decision.left_ids == decision.right_ids == ("other",)
+    (case,) = result.ambiguous
+    assert case.kind is AmbiguityKind.COMPETING_HYPOTHESES
+    expected = {
+        (("a",), ("y",), 0),
+        (("c",), ("x",), 0),
+        (("a", "b"), ("x",), 10),
+        (("c",), ("y", "z"), 10),
+    }
+    if mirror:
+        expected = {(rhs, lhs, cost) for lhs, rhs, cost in expected}
+    assert {(h.left_ids, h.right_ids, h.cost_units) for h in case.hypotheses} == expected
+
+
+def test_joint_review_preserves_the_raw_optimum_and_charges_the_shared_budget() -> None:
+    component = _bridge()
+    cfg = replace(CFG, window=DateWindowPolicy(0, 1))
+    budget = SearchBudgetTracker(
+        max_nodes=cfg.budgets.max_search_nodes, timeout_ms=cfg.budgets.component_timeout_ms
+    )
+    pairs = PairwiseCandidateGenerator().generate(component, cfg, budget)
+    batches = BatchCandidateGenerator().generate(component, cfg, budget)
+    candidates = sorted((*pairs, *batches), key=_hypothesis_sort_key)
+    expected = exhaustive_oracle(
+        [r.record_id for r in component.left_records],
+        [r.record_id for r in component.right_records],
+        candidates,
+        unmatched_record_cost=10_000,
+    )
+    raw = optimize(component, candidates, cfg, budget)
+    assert raw.optimal_cost == expected.optimal_cost == 20
+    assert raw.possible_indices == expected.possible_indices == {2, 3}
+    assert raw.required_indices == expected.required_indices == {2, 3}
+    assert raw.certain_unmatched_left_ids == expected.certain_unmatched_left_ids == set()
+    assert raw.certain_unmatched_right_ids == expected.certain_unmatched_right_ids == set()
+    assert raw.coverage_rivals == {0, 1}
+
+    # Stop one charge before the last coverage check completes.
+    limited = replace(cfg, budgets=ResourceBudgets(max_search_nodes=budget.nodes_visited - 1))
+    result = global_pipeline().run(component.left_records, component.right_records, limited)
+    assert not result.confirmed and not result.unmatched
+    (case,) = result.ambiguous
+    assert case.kind is AmbiguityKind.SEARCH_BUDGET_EXCEEDED
+    assert "resolution" in case.reason and not case.hypotheses
 
 
 def test_cost_policy_reaches_all_stages_and_audit() -> None:

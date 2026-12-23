@@ -101,6 +101,14 @@ class TestRedaction:
     def test_redact_text_truncates(self) -> None:
         assert redact_text("a" * 50, max_len=10) == "aaaaaaa..."
 
+    def test_redact_text_masks_email_and_cpf_embedded_in_underscored_filename(self) -> None:
+        raw = "extrato_joao.silva@empresa.example_123.456.789-01.csv"
+        redacted = redact_text(raw, max_len=200)
+        assert "joao.silva@empresa.example" not in redacted
+        assert "123.456.789-01" not in redacted
+        assert "[EMAIL]" in redacted
+        assert "[CPF]" in redacted
+
     def test_sanitize_error_context_whitelists_primitives_without_stringifying_objects(
         self,
     ) -> None:
@@ -248,6 +256,17 @@ class TestLimitsAndBudgetTracker:
             assert "12.345.678/0001-99" not in text
             assert "987654321" not in text
         assert err.safe_context["record_fingerprint"] == "0123456789abcdef"
+
+    def test_input_security_error_matches_redact_text_for_underscored_email(self) -> None:
+        raw = "fail user@example.com_extra"
+        expected = redact_text(raw)
+        assert expected == "fail [EMAIL]_extra"
+
+        err = InputSecurityError(raw, safe_context={"detail": raw})
+        assert err.message == expected
+        assert err.safe_context["detail"] == expected
+        for text in (err.message, str(err), repr(err), str(err.safe_context)):
+            assert "user@example.com" not in text
 
 
 class TestSafePathsAndAtomicWrites:

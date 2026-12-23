@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from typing import Protocol, runtime_checkable
 
 from lastro.domain.config import ReconciliationConfig
 from lastro.domain.decisions import (
@@ -515,6 +516,13 @@ def _compute_metrics(
     )
 
 
+@runtime_checkable
+class _UsesCandidates(Protocol):
+    """Optional run-local evidence for diagnostics, without retaining a previous run."""
+
+    def with_candidates(self, candidates: Iterable[CandidateHypothesis]) -> DiagnosticAnalyzer: ...
+
+
 class ReconciliationPipeline:
     """Deterministic orchestration pipeline enforcing budgets and runtime invariants."""
 
@@ -767,7 +775,14 @@ class ReconciliationPipeline:
             sorted(ambiguous_list, key=lambda c: (c.left_ids, c.right_ids, c.case_id))
         )
 
-        raw_unmatched = self._diagnostics.diagnose(
+        diagnostics = self._diagnostics
+        if (unmatched_left_input or unmatched_right_input) and isinstance(
+            diagnostics, _UsesCandidates
+        ):
+            diagnostics = diagnostics.with_candidates(
+                h for scope in component_scopes for h in scope.candidates
+            )
+        raw_unmatched = diagnostics.diagnose(
             unmatched_left_input,
             unmatched_right_input,
             sorted_left,
