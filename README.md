@@ -1,7 +1,7 @@
 # Lastro
 
-Projeto em Python que estou montando para conciliar dois arquivos financeiros (tipo extrato bancário e planilha/ERP) quando eles não têm um ID único igual dos dois lados.
+Estou montando o Lastro em Python pra conciliar um extrato bancário com uma planilha, mesmo quando os dois não têm um ID em comum.
 
-A ideia é ir construindo aos poucos uma CLI local que faça o batimento de forma determinística, mostre claramente os casos ambíguos pra revisão manual e depois gere um relatório HTML simples de ler.
+Já consigo ler os dois arquivos em CSV e salvar o resultado em JSON. O Lastro só confirma os vínculos exatos. Se um lançamento de R$ 100 puder bater com duas linhas diferentes da planilha, por exemplo, ele deixa o caso pra eu revisar.
 
-Por enquanto o repositório só tem a estrutura inicial.
+Também fiz um gerador de dados fictícios com gabarito pra testar a conciliação sem usar um extrato de verdade.

@@ -1,0 +1,436 @@
+"""Defensive tests for `lastro.io.csv_loader`."""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from lastro.domain.config import DateWindowPolicy, ReconciliationConfig, ResourceBudgets
+from lastro.domain.errors import (
+    ConfigurationError,
+    CurrencyMismatchError,
+    InputSecurityError,
+    ResourceLimitError,
+)
+from lastro.domain.money import CurrencyCode, Money
+from lastro.domain.records import Side
+from lastro.io.csv_loader import CsvColumnMapping, CsvLoadOptions, CsvRecordLoader
+from lastro.io.normalizer import DateFormatMode, DecimalConvention
+from lastro.ports.ingestion import RecordLoader
+
+BRL = CurrencyCode("BRL")
+USD = CurrencyCode("USD")
+
+
+def _write_csv(path: Path, content: str, *, encoding: str = "utf-8") -> Path:
+    path.write_bytes(content.encode(encoding))
+    return path
+
+
+class TestCsvRecordLoaderHappyPaths:
+    def test_comma_and_semicolon_utf8_bom_and_optional_columns(self, tmp_path: Path) -> None:
+        csv_path = _write_csv(
+            tmp_path / "extrato.csv",
+            (
+                "data;data_valor;valor;moeda;descricao;chave;contraparte;dc;canal\n"
+                "15/03/2026;17/03/2026;1.234,56;BRL;Pix Café;NSU-01;Loja Alpha;C;pix\n"
+                "16/03/2026;;450,00;BRL;Tarifa Mensal;;Banco Beta;D;tarifa\n"
+            ),
+            encoding="utf-8-sig",
+        )
+        options = CsvLoadOptions(
+            columns=CsvColumnMapping(
+                booking_date="data",
+                value_date="data_valor",
+                amount="valor",
+                currency="moeda",
+                description="descricao",
+                strong_key="chave",
+                counterparty="contraparte",
+                dc_indicator="dc",
+                tag_columns=("canal",),
+            ),
+            decimal_convention=DecimalConvention.BR,
+            date_mode=DateFormatMode.BR,
+            base_dir=tmp_path,
+        )
+        loader: RecordLoader = CsvRecordLoader(options)
+        output = loader.load(csv_path, side=Side.LEFT, config=ReconciliationConfig())
+
+        assert output.source_name == "extrato.csv"
+        assert output.source_sha256 == hashlib.sha256(csv_path.read_bytes()).hexdigest()
+        assert output.quarantined == ()
+        assert len(output.records) == 2
+
+        first, second = output.records
+        assert first.money == Money(123_456, BRL)
+        assert first.booking_date == date(2026, 3, 15)
+        assert first.value_date == date(2026, 3, 17)
+        assert first.description_normalized == "PIX CAFÉ"
+        assert first.strong_key == "NSU-01"
+        assert first.counterparty == "LOJA ALPHA"
+        assert first.tags == (("canal", "PIX"),)
+        assert first.provenance is not None
+        assert first.provenance.row_number == 2
+        assert first.provenance.source_name == "extrato.csv"
+
+        assert second.money == Money(-45_000, BRL)
+        assert second.value_date is None
+        assert second.strong_key is None
+        assert second.counterparty == "BANCO BETA"
+        assert second.provenance is not None
+        assert second.provenance.row_number == 3
+
+    def test_cp1252_encoding_and_comma_delimiter(self, tmp_path: Path) -> None:
+        csv_path = _write_csv(
+            tmp_path / "cp1252.csv",
+            "booking_date,amount,description\n2026-03-15,99.90,Compra João — Café\n",
+            encoding="cp1252",
+        )
+        options = CsvLoadOptions(
+            columns=CsvColumnMapping(description="description"),
+            default_currency=USD,
+            decimal_convention=DecimalConvention.US,
+            date_mode=DateFormatMode.ISO,
+            encoding="utf-8",
+            fallback_encodings=("cp1252",),
+            base_dir=tmp_path,
+        )
+        output = CsvRecordLoader(options).load(
+            csv_path, side=Side.RIGHT, config=ReconciliationConfig()
+        )
+        assert len(output.records) == 1
+        assert output.records[0].money == Money(9_990, USD)
+        assert output.records[0].description_normalized == "COMPRA JOÃO — CAFÉ"
+
+    def test_timezone_normalization_and_permutation_invariance_with_duplicates(
+        self, tmp_path: Path
+    ) -> None:
+        rows_order_1 = (
+            "booking_date,amount,description\n"
+            "2026-03-15T23:30:00-03:00,50.00,Cafe\n"
+            "2026-03-16T02:30:00Z,50.00,Cafe\n"
+            "2026-03-17,80.00,Padaria\n"
+        )
+        rows_order_2 = (
+            "booking_date,amount,description\n"
+            "2026-03-17,80.00,Padaria\n"
+            "2026-03-16T02:30:00Z,50.00,Cafe\n"
+            "2026-03-15T23:30:00-03:00,50.00,Cafe\n"
+        )
+        p1 = _write_csv(tmp_path / "a.csv", rows_order_1)
+        p2 = _write_csv(tmp_path / "b.csv", rows_order_2)
+
+        options = CsvLoadOptions(
+            columns=CsvColumnMapping(description="description"),
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.ISO,
+            date_mode=DateFormatMode.AUTO,
+            base_dir=tmp_path,
+        )
+        config = ReconciliationConfig(
+            window=DateWindowPolicy(timezone_name="America/Sao_Paulo")
+        )
+        out1 = CsvRecordLoader(options).load(p1, side=Side.LEFT, config=config)
+        out2 = CsvRecordLoader(options).load(p2, side=Side.LEFT, config=config)
+
+        assert len(out1.records) == 3
+        ids1 = {r.record_id for r in out1.records}
+        ids2 = {r.record_id for r in out2.records}
+        assert len(ids1) == 3
+        assert ids1 == ids2
+        # Both Cafe rows landed on 2026-03-15 and got #1 and #2 suffixes.
+        cafe_ids = sorted(r.record_id for r in out1.records if r.description_normalized == "CAFE")
+        assert len(cafe_ids) == 2
+        assert cafe_ids[0].endswith("#1")
+        assert cafe_ids[1].endswith("#2")
+        assert all(
+            r.booking_date == date(2026, 3, 15)
+            for r in out1.records
+            if r.description_normalized == "CAFE"
+        )
+
+
+class TestCsvStrictAndQuarantineBehavior:
+    def test_strict_default_fails_fast_without_leaking_pii(self, tmp_path: Path) -> None:
+        sensitive_cpf = "123.456.789-01"
+        sensitive_email = "cliente.secreto@example.invalid"
+        sensitive_desc = f"PIX CPF {sensitive_cpf} {sensitive_email}"
+        csv_path = _write_csv(
+            tmp_path / "bad_strict.csv",
+            (
+                "booking_date,amount,description\n"
+                f"2026-03-15,RAWCELL_{sensitive_cpf},{sensitive_desc}\n"
+            ),
+        )
+        options = CsvLoadOptions(
+            columns=CsvColumnMapping(description="description"),
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.BR,
+            date_mode=DateFormatMode.ISO,
+            base_dir=tmp_path,
+        )
+        assert options.strict is True
+
+        with pytest.raises(InputSecurityError) as exc_info:
+            CsvRecordLoader(options).load(
+                csv_path, side=Side.LEFT, config=ReconciliationConfig()
+            )
+
+        err = exc_info.value
+        assert err.safe_context["row_number"] == 2
+        assert err.safe_context["field"] == "amount"
+        assert err.safe_context["side"] == "LEFT"
+        for text in (err.message, str(err), repr(err), repr(err.safe_context)):
+            assert sensitive_cpf not in text
+            assert sensitive_email not in text
+            assert "RAWCELL_" not in text
+
+    def test_strict_currency_conflict_raises_currency_mismatch(self, tmp_path: Path) -> None:
+        csv_path = _write_csv(
+            tmp_path / "curr_conflict.csv",
+            "booking_date,amount,currency\n2026-03-15,USD 100.00,BRL\n",
+        )
+        options = CsvLoadOptions(
+            columns=CsvColumnMapping(currency="currency"),
+            decimal_convention=DecimalConvention.US,
+            date_mode=DateFormatMode.ISO,
+            base_dir=tmp_path,
+        )
+        with pytest.raises(CurrencyMismatchError) as exc_info:
+            CsvRecordLoader(options).load(
+                csv_path, side=Side.LEFT, config=ReconciliationConfig()
+            )
+        assert exc_info.value.code == "CURRENCY_SYMBOL_MISMATCH"
+        assert exc_info.value.safe_context["row_number"] == 2
+
+    def test_permissive_mode_quarantines_bad_rows_without_raw_payload(
+        self, tmp_path: Path
+    ) -> None:
+        csv_path = _write_csv(
+            tmp_path / "mixed.csv",
+            (
+                "booking_date,amount,description\n"
+                "2026-03-15,100.00,Valid row 1\n"
+                "03/04/2026,50.00,Ambiguous date CPF 123.456.789-01\n"
+                "2026-03-16,1.234,Ambiguous amount alice@example.com\n"
+                "2026-03-17,200.00,Extra,Column\n"
+                "2026-03-18,300.00,Valid row 2\n"
+            ),
+        )
+        options = CsvLoadOptions(
+            columns=CsvColumnMapping(description="description"),
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.AUTO,
+            date_mode=DateFormatMode.AUTO,
+            strict=False,
+            base_dir=tmp_path,
+        )
+        output = CsvRecordLoader(options).load(
+            csv_path, side=Side.LEFT, config=ReconciliationConfig()
+        )
+
+        assert len(output.records) == 2
+        assert [r.money.amount_minor for r in output.records] == [10_000, 30_000]
+        assert len(output.quarantined) == 3
+
+        q_date, q_amt, q_cols = output.quarantined
+        assert (q_date.row_number, q_date.error_code, q_date.field_name) == (
+            3,
+            "AMBIGUOUS_DATE_FORMAT",
+            "booking_date",
+        )
+        assert (q_amt.row_number, q_amt.error_code, q_amt.field_name) == (
+            4,
+            "AMBIGUOUS_AMOUNT_FORMAT",
+            "amount",
+        )
+        assert (q_cols.row_number, q_cols.error_code, q_cols.field_name) == (
+            5,
+            "COLUMN_COUNT_MISMATCH",
+            None,
+        )
+        for q in output.quarantined:
+            assert len(q.raw_fingerprint_sha256) == 64
+            q_repr = repr(q)
+            assert "123.456.789-01" not in q_repr
+            assert "alice@example.com" not in q_repr
+
+
+class TestCsvSecurityAndStructuralControls:
+    def test_enforces_file_size_and_row_count_budgets(self, tmp_path: Path) -> None:
+        csv_path = _write_csv(
+            tmp_path / "rows.csv",
+            (
+                "booking_date,amount\n"
+                "2026-03-15,10.00\n"
+                "2026-03-16,20.00\n"
+                "2026-03-17,30.00\n"
+            ),
+        )
+        options = CsvLoadOptions(
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.ISO,
+            date_mode=DateFormatMode.ISO,
+            base_dir=tmp_path,
+        )
+
+        tiny_bytes_cfg = ReconciliationConfig(budgets=ResourceBudgets(max_file_bytes=20))
+        with pytest.raises(ResourceLimitError) as size_exc:
+            CsvRecordLoader(options).load(csv_path, side=Side.LEFT, config=tiny_bytes_cfg)
+        assert size_exc.value.code == "FILE_SIZE_LIMIT_EXCEEDED"
+
+        tiny_rows_cfg = ReconciliationConfig(budgets=ResourceBudgets(max_rows_per_side=2))
+        with pytest.raises(ResourceLimitError) as rows_exc:
+            CsvRecordLoader(options).load(csv_path, side=Side.LEFT, config=tiny_rows_cfg)
+        assert rows_exc.value.code == "ROW_COUNT_LIMIT_EXCEEDED"
+
+        # Even in strict=False mode, quarantined rows count toward max_rows_per_side.
+        bad_rows_path = _write_csv(
+            tmp_path / "bad_rows.csv",
+            "booking_date,amount\nbad,1\nbad,2\nbad,3\n",
+        )
+        permissive = CsvLoadOptions(
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.ISO,
+            date_mode=DateFormatMode.ISO,
+            strict=False,
+            base_dir=tmp_path,
+        )
+        with pytest.raises(ResourceLimitError) as q_rows_exc:
+            CsvRecordLoader(permissive).load(bad_rows_path, side=Side.LEFT, config=tiny_rows_cfg)
+        assert q_rows_exc.value.code == "ROW_COUNT_LIMIT_EXCEEDED"
+
+    def test_blocks_path_traversal_symlinks_and_null_bytes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sandbox = tmp_path / "sandbox"
+        sandbox.mkdir()
+        outside = _write_csv(tmp_path / "secret.csv", "booking_date,amount\n2026-03-15,10.00\n")
+
+        options = CsvLoadOptions(
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.ISO,
+            date_mode=DateFormatMode.ISO,
+            base_dir=sandbox,
+        )
+        loader = CsvRecordLoader(options)
+
+        with pytest.raises(InputSecurityError) as trav_exc:
+            loader.load(Path("../secret.csv"), side=Side.LEFT, config=ReconciliationConfig())
+        assert trav_exc.value.code == "PATH_TRAVERSAL"
+
+        with pytest.raises(InputSecurityError) as abs_trav:
+            loader.load(outside, side=Side.LEFT, config=ReconciliationConfig())
+        assert abs_trav.value.code == "PATH_TRAVERSAL"
+
+        # Symlink check (simulated fallback if OS blocks creating real symlinks).
+        link_path = sandbox / "link.csv"
+        real_path = _write_csv(sandbox / "real.csv", "booking_date,amount\n2026-03-15,10.00\n")
+        try:
+            link_path.symlink_to(real_path)
+        except OSError:
+            original_is_symlink = Path.is_symlink
+
+            def fake_is_symlink(self: Path) -> bool:
+                if self == link_path:
+                    return True
+                return original_is_symlink(self)
+
+            monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+
+        with pytest.raises(InputSecurityError) as sym_exc:
+            loader.load(link_path, side=Side.LEFT, config=ReconciliationConfig())
+        assert sym_exc.value.code == "SYMLINK_NOT_ALLOWED"
+
+        nul_path = sandbox / "nul.csv"
+        nul_path.write_bytes(b"booking_date,amount\n2026-03-15,10\x00.00\n")
+        with pytest.raises(InputSecurityError) as nul_exc:
+            loader.load(nul_path, side=Side.LEFT, config=ReconciliationConfig())
+        assert nul_exc.value.code == "NULL_BYTE_IN_CSV"
+
+    def test_rejects_empty_file_missing_duplicate_headers_and_column_mismatches(
+        self, tmp_path: Path
+    ) -> None:
+        options = CsvLoadOptions(
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.ISO,
+            date_mode=DateFormatMode.ISO,
+            base_dir=tmp_path,
+        )
+        loader = CsvRecordLoader(options)
+        cfg = ReconciliationConfig()
+
+        empty = _write_csv(tmp_path / "empty.csv", "")
+        with pytest.raises(InputSecurityError) as empty_exc:
+            loader.load(empty, side=Side.LEFT, config=cfg)
+        assert empty_exc.value.code == "EMPTY_CSV_FILE"
+
+        no_header = _write_csv(tmp_path / "no_header.csv", "\n2026-03-15,10.00\n")
+        with pytest.raises(InputSecurityError) as no_hdr_exc:
+            loader.load(no_header, side=Side.LEFT, config=cfg)
+        assert no_hdr_exc.value.code == "MISSING_CSV_HEADER"
+
+        dup_header = _write_csv(
+            tmp_path / "dup.csv",
+            "booking_date,amount,amount\n2026-03-15,10.00,10.00\n",
+        )
+        with pytest.raises(InputSecurityError) as dup_exc:
+            loader.load(dup_header, side=Side.LEFT, config=cfg)
+        assert dup_exc.value.code == "DUPLICATE_CSV_HEADER"
+
+        missing_col = _write_csv(tmp_path / "missing.csv", "booking_date,other\n2026-03-15,x\n")
+        with pytest.raises(InputSecurityError) as miss_exc:
+            loader.load(missing_col, side=Side.LEFT, config=cfg)
+        assert miss_exc.value.code == "MISSING_REQUIRED_COLUMNS"
+
+        short_row = _write_csv(tmp_path / "short.csv", "booking_date,amount\n2026-03-15\n")
+        with pytest.raises(InputSecurityError) as short_exc:
+            loader.load(short_row, side=Side.LEFT, config=cfg)
+        assert short_exc.value.code == "COLUMN_COUNT_MISMATCH"
+
+        extra_row = _write_csv(
+            tmp_path / "extra.csv", "booking_date,amount\n2026-03-15,10.00,EXTRA\n"
+        )
+        with pytest.raises(InputSecurityError) as extra_exc:
+            loader.load(extra_row, side=Side.LEFT, config=cfg)
+        assert extra_exc.value.code == "COLUMN_COUNT_MISMATCH"
+
+    def test_requires_currency_source_in_options(self) -> None:
+        with pytest.raises(ConfigurationError) as exc_info:
+            CsvLoadOptions()
+        assert exc_info.value.code == "MISSING_CURRENCY_SOURCE"
+
+    def test_blank_row_policy_and_header_only_csv(self, tmp_path: Path) -> None:
+        cfg = ReconciliationConfig()
+        header_only = _write_csv(tmp_path / "header_only.csv", "booking_date,amount\n")
+        base_opts = CsvLoadOptions(
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.ISO,
+            date_mode=DateFormatMode.ISO,
+            base_dir=tmp_path,
+        )
+        out_empty = CsvRecordLoader(base_opts).load(header_only, side=Side.LEFT, config=cfg)
+        assert out_empty.records == ()
+        assert out_empty.quarantined == ()
+
+        with_blank = _write_csv(
+            tmp_path / "blank_row.csv",
+            "booking_date,amount\n2026-03-15,10.00\n\n2026-03-16,20.00\n",
+        )
+        with pytest.raises(InputSecurityError) as blank_exc:
+            CsvRecordLoader(base_opts).load(with_blank, side=Side.LEFT, config=cfg)
+        assert blank_exc.value.code == "EMPTY_CSV_ROW"
+
+        skip_opts = CsvLoadOptions(
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.ISO,
+            date_mode=DateFormatMode.ISO,
+            skip_blank_rows=True,
+            base_dir=tmp_path,
+        )
+        out_skipped = CsvRecordLoader(skip_opts).load(with_blank, side=Side.LEFT, config=cfg)
+        assert [r.money.amount_minor for r in out_skipped.records] == [1_000, 2_000]
