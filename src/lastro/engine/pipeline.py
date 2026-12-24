@@ -7,6 +7,7 @@ import json
 from collections.abc import Callable, Iterable, Sequence
 from typing import Protocol, runtime_checkable
 
+from lastro._version import __version__
 from lastro.domain.config import ReconciliationConfig
 from lastro.domain.decisions import (
     AmbiguityKind,
@@ -39,7 +40,7 @@ from lastro.ports.matching import (
 )
 from lastro.security.limits import SearchBudgetTracker
 
-_DEFAULT_ENGINE_VERSION = "0.1.0.dev0"
+_DEFAULT_ENGINE_VERSION = __version__
 
 
 def _stable_case_id(prefix: str, left_ids: tuple[str, ...], right_ids: tuple[str, ...]) -> str:
@@ -544,6 +545,11 @@ class ReconciliationPipeline:
         self._engine_version = engine_version
         self._schema_version = schema_version
         self._clock_ns = clock_ns
+
+    @property
+    def engine_version(self) -> str:
+        """Version identifier stamped onto audit metadata for runs of this pipeline."""
+        return self._engine_version
 
     def run(
         self,

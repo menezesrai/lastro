@@ -8,7 +8,24 @@ version = "0.1.0.dev0"
 description = "Conciliacao financeira deterministica e auditavel sem chave unica comum."
 readme = "README.md"
 requires-python = ">=3.11"
+authors = [{ name = "Raí Menezes" }]
+keywords = ["reconciliation", "finance", "ofx", "csv", "cli", "audit"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Typing :: Typed",
+    "Topic :: Office/Business :: Financial :: Accounting",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/menezesrai/lastro"
+Repository = "https://github.com/menezesrai/lastro"
+Issues = "https://github.com/menezesrai/lastro/issues"
 
 [project.scripts]
 lastro = "lastro.cli.main:main"

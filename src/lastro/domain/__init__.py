@@ -22,7 +22,6 @@ from lastro.domain.decisions import (
     UnmatchedRecord,
 )
 from lastro.domain.errors import (
-    AdapterNotImplementedError,
     ConfigurationError,
     CurrencyMismatchError,
     InputSecurityError,
@@ -51,7 +50,6 @@ from lastro.domain.records import (
 )
 
 __all__ = [
-    "AdapterNotImplementedError",
     "AmbiguityKind",
     "AmbiguousCase",
     "AmountExplanation",

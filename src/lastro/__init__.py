@@ -1,5 +1,6 @@
 """Lastro: deterministic and auditable financial reconciliation without a shared key."""
 
+from lastro._version import __version__
 from lastro.domain.config import (
     CalendarMode,
     DateWindowPolicy,
@@ -22,7 +23,6 @@ from lastro.domain.decisions import (
     UnmatchedRecord,
 )
 from lastro.domain.errors import (
-    AdapterNotImplementedError,
     ConfigurationError,
     CurrencyMismatchError,
     InputSecurityError,
@@ -48,12 +48,11 @@ from lastro.domain.records import (
     Side,
     SourceProvenance,
 )
+from lastro.engine.exact import exact_pipeline
+from lastro.engine.global_pipeline import global_pipeline
 from lastro.engine.pipeline import ReconciliationPipeline
 
-__version__ = "0.1.0.dev0"
-
 __all__ = [
-    "AdapterNotImplementedError",
     "AmbiguityKind",
     "AmbiguousCase",
     "AmountExplanation",
@@ -89,6 +88,8 @@ __all__ = [
     "UnmatchedReasonCode",
     "UnmatchedRecord",
     "__version__",
+    "exact_pipeline",
+    "global_pipeline",
     "verify_quarantine_invariants",
     "verify_reconciliation_invariants",
 ]

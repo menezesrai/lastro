@@ -634,6 +634,19 @@ def _format_bench_rows(
 
 
 def _handle_scale_bench(args: argparse.Namespace) -> int:
+    if args.json_out is not None or args.html_out is not None:
+        raise ConfigurationError(
+            "Benchmark de escala (--scale) não suporta --json-out ou --html-out",
+            code="SCALE_OUTPUT_UNSUPPORTED",
+            safe_context={"field": "scale"},
+        )
+    if args.engine == "exact":
+        raise ConfigurationError(
+            "Benchmark de escala (--scale) suporta apenas o motor 'global'",
+            code="SCALE_ENGINE_UNSUPPORTED",
+            safe_context={"field": "engine"},
+        )
+
     seeds: tuple[int, ...] = tuple(args.seed) if args.seed else (0,)
     include_fees = not args.no_fee and args.fee_bps > 0
     fee_bps = 0 if args.no_fee else args.fee_bps
@@ -644,7 +657,7 @@ def _handle_scale_bench(args: argparse.Namespace) -> int:
             safe_context={"field": "fee_bps"},
         )
 
-    engine_name = "exact" if args.engine == "exact" else "global"
+    engine_name = "global"
     custom_counts: tuple[int, ...] | None = tuple(args.pair_count) if args.pair_count else None
     if custom_counts is not None:
         for count in custom_counts:
@@ -697,6 +710,7 @@ def _handle_scale_bench(args: argparse.Namespace) -> int:
                     )
                 )
 
+    sys.stdout.write(f"Benchmark de escala (motor: {engine_name})\n")
     sys.stdout.write(format_scale_table(reports) + "\n")
     return EXIT_OK
 
@@ -787,11 +801,61 @@ def _handle_bench(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+_ALLOWED_CANONICAL_ROLES: frozenset[str] = frozenset(
+    {
+        "amount",
+        "booking_date",
+        "counterparty",
+        "currency",
+        "description",
+        "record_id",
+        "strong_key",
+        "value_date",
+    }
+)
+
+_CLI_EXAMPLES = (
+    "Exemplos:\n"
+    "  lastro run --left erp.csv --right extrato.ofx --fee-rule mdr:279 --html-out relatorio.html\n"
+    "  lastro bench --seed 0 --html-out demo.html"
+)
+
+
+def _format_lastro_error(err: LastroError) -> str:
+    """Format a safe user-facing CLI error line without leaking raw inputs or PII."""
+    base = f"[{err.code}] {err.message}"
+    if err.code != "MISSING_REQUIRED_COLUMNS":
+        return base
+
+    details: list[str] = []
+    raw_side = err.safe_context.get("side")
+    if isinstance(raw_side, str):
+        side_lower = raw_side.lower()
+        if side_lower in {"left", "right"}:
+            details.append(f"lado={side_lower}")
+
+    raw_roles = err.safe_context.get("missing_roles")
+    if isinstance(raw_roles, str):
+        safe_roles = [
+            role
+            for role in (token.strip() for token in raw_roles.split(","))
+            if role in _ALLOWED_CANONICAL_ROLES
+        ]
+        if safe_roles:
+            details.append(f"campos={', '.join(safe_roles)}")
+
+    if details:
+        return f"{base} ({'; '.join(details)})"
+    return base
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level argparse CLI parser for Lastro."""
     parser = _SafeArgumentParser(
         prog="lastro",
         description="Conciliação financeira determinística e auditável sem chave única comum.",
+        epilog=_CLI_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--version",
@@ -808,221 +872,256 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser = subparsers.add_parser(
         "run",
         help="Executa a conciliação entre dois arquivos CSV/OFX e exporta JSON/HTML.",
+        description=(
+            "Concilia dois arquivos CSV/OFX com regras explícitas de janela, taxas e lotes.\n"
+            "Referência de janela: data_right - data_left em [-days-before, +days-after] "
+            "(usualmente ERP/lançamento em --left e extrato/liquidação em --right; "
+            "ajuste --days-before se passar o extrato em --left)."
+        ),
+        epilog=_CLI_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    run_parser.add_argument("--left", type=Path, required=True, help="Arquivo do lado esquerdo.")
-    run_parser.add_argument("--right", type=Path, required=True, help="Arquivo do lado direito.")
-    run_parser.add_argument(
+
+    input_group = run_parser.add_argument_group("Entrada")
+    input_group.add_argument(
+        "--left",
+        type=Path,
+        required=True,
+        help="Arquivo do lado esquerdo (data de referência da janela; usualmente ERP/lançamento).",
+    )
+    input_group.add_argument(
+        "--right",
+        type=Path,
+        required=True,
+        help=(
+            "Arquivo do lado direito (usualmente extrato bancário/liquidação; "
+            "comparado contra --left)."
+        ),
+    )
+    input_group.add_argument(
         "--left-format",
         choices=("auto", "csv", "ofx"),
         default="auto",
         help="Formato do lado esquerdo: auto (.ofx/.qfx -> OFX, demais -> CSV), csv ou ofx.",
     )
-    run_parser.add_argument(
+    input_group.add_argument(
         "--right-format",
         choices=("auto", "csv", "ofx"),
         default="auto",
         help="Formato do lado direito: auto (.ofx/.qfx -> OFX, demais -> CSV), csv ou ofx.",
     )
 
-    # Shared column mappings
-    run_parser.add_argument("--date-col", default="date", help="Coluna de data (padrão: date).")
-    run_parser.add_argument(
+    columns_group = run_parser.add_argument_group("Colunas CSV")
+    columns_group.add_argument("--date-col", default="date", help="Coluna de data (padrão: date).")
+    columns_group.add_argument(
         "--amount-col", default="amount", help="Coluna de valor (padrão: amount)."
     )
-    run_parser.add_argument(
+    columns_group.add_argument(
         "--desc-col",
         default=None,
         help="Coluna de descrição (padrão: description, se presente; '' desativa).",
     )
-    run_parser.add_argument("--currency-col", default=None, help="Coluna opcional de moeda.")
-    run_parser.add_argument(
+    columns_group.add_argument("--currency-col", default=None, help="Coluna opcional de moeda.")
+    columns_group.add_argument(
         "--strong-key-col", default=None, help="Coluna opcional de chave forte."
     )
-    run_parser.add_argument(
+    columns_group.add_argument(
         "--counterparty-col", default=None, help="Coluna opcional de contraparte."
     )
-    run_parser.add_argument(
+    columns_group.add_argument(
         "--value-date-col", default=None, help="Coluna opcional de data-valor."
     )
 
-    # Per-side column overrides
-    for side_prefix in ("left", "right"):
-        run_parser.add_argument(
+    for side_prefix, side_label in (("left", "esquerdo"), ("right", "direito")):
+        columns_group.add_argument(
             f"--{side_prefix}-date-col",
             default=None,
-            help=f"Override da coluna de data do lado {side_prefix}.",
+            help=f"Override da coluna de data do lado {side_label}.",
         )
-        run_parser.add_argument(
+        columns_group.add_argument(
             f"--{side_prefix}-amount-col",
             default=None,
-            help=f"Override da coluna de valor do lado {side_prefix}.",
+            help=f"Override da coluna de valor do lado {side_label}.",
         )
-        run_parser.add_argument(
+        columns_group.add_argument(
             f"--{side_prefix}-desc-col",
             default=None,
-            help=f"Override da coluna de descrição do lado {side_prefix}.",
+            help=f"Override da coluna de descrição do lado {side_label}.",
         )
-        run_parser.add_argument(
+        columns_group.add_argument(
             f"--{side_prefix}-currency-col",
             default=None,
-            help=f"Override da coluna de moeda do lado {side_prefix}.",
+            help=f"Override da coluna de moeda do lado {side_label}.",
         )
-        run_parser.add_argument(
+        columns_group.add_argument(
             f"--{side_prefix}-strong-key-col",
             default=None,
-            help=f"Override da coluna de chave forte do lado {side_prefix}.",
+            help=f"Override da coluna de chave forte do lado {side_label}.",
         )
-        run_parser.add_argument(
+        columns_group.add_argument(
             f"--{side_prefix}-counterparty-col",
             default=None,
-            help=f"Override da coluna de contraparte do lado {side_prefix}.",
+            help=f"Override da coluna de contraparte do lado {side_label}.",
         )
-        run_parser.add_argument(
+        columns_group.add_argument(
             f"--{side_prefix}-value-date-col",
             default=None,
-            help=f"Override da coluna de data-valor do lado {side_prefix}.",
-        )
-        run_parser.add_argument(
-            f"--{side_prefix}-decimal-convention",
-            choices=("auto", "br", "us", "iso"),
-            default=None,
-            help=f"Override da convenção decimal do lado {side_prefix}.",
-        )
-        run_parser.add_argument(
-            f"--{side_prefix}-date-format",
-            choices=("auto", "iso", "br", "us"),
-            default=None,
-            help=f"Override do formato de data do lado {side_prefix}.",
-        )
-        run_parser.add_argument(
-            f"--{side_prefix}-delimiter",
-            default=None,
-            help=f"Override do delimitador CSV do lado {side_prefix}.",
+            help=f"Override da coluna de data-valor do lado {side_label}.",
         )
 
-    # CSV format options
-    run_parser.add_argument("--currency", default="BRL", help="Moeda padrão ISO 4217 (BRL).")
-    run_parser.add_argument(
+    csv_format_group = run_parser.add_argument_group("Formato CSV")
+    csv_format_group.add_argument("--currency", default="BRL", help="Moeda padrão ISO 4217 (BRL).")
+    csv_format_group.add_argument(
         "--decimal-convention",
         choices=("auto", "br", "us", "iso"),
         default="auto",
         help="Convenção decimal dos valores (padrão: auto).",
     )
-    run_parser.add_argument(
+    csv_format_group.add_argument(
         "--date-format",
         choices=("auto", "iso", "br", "us"),
         default="auto",
         help="Formato de data dos CSVs (padrão: auto).",
     )
-    run_parser.add_argument("--delimiter", default=None, help="Delimitador CSV opcional.")
-    run_parser.add_argument(
+    csv_format_group.add_argument("--delimiter", default=None, help="Delimitador CSV opcional.")
+    csv_format_group.add_argument(
         "--encoding",
         default=None,
         help="Encoding de leitura (padrão: utf-8-sig para CSV; autodetectado para OFX).",
     )
-    run_parser.add_argument(
+    csv_format_group.add_argument(
         "--permissive",
         action="store_true",
         default=False,
         help="Desliga modo strict e isola linhas inválidas em quarentena.",
     )
+    for side_prefix, side_label in (("left", "esquerdo"), ("right", "direito")):
+        csv_format_group.add_argument(
+            f"--{side_prefix}-decimal-convention",
+            choices=("auto", "br", "us", "iso"),
+            default=None,
+            help=f"Override da convenção decimal do lado {side_label}.",
+        )
+        csv_format_group.add_argument(
+            f"--{side_prefix}-date-format",
+            choices=("auto", "iso", "br", "us"),
+            default=None,
+            help=f"Override do formato de data do lado {side_label}.",
+        )
+        csv_format_group.add_argument(
+            f"--{side_prefix}-delimiter",
+            default=None,
+            help=f"Override do delimitador CSV do lado {side_label}.",
+        )
 
-    # Engine & matching policy options
-    run_parser.add_argument(
+    policy_group = run_parser.add_argument_group("Janela e taxas")
+    policy_group.add_argument(
         "--engine",
         choices=("global", "exact"),
         default="global",
         help="Motor de conciliação (padrão: global).",
     )
-    run_parser.add_argument(
-        "--days-before", type=int, default=1, help="Dias permitidos antes da data base (1)."
+    policy_group.add_argument(
+        "--days-before",
+        type=int,
+        default=1,
+        help=(
+            "Dias permitidos antes da data de --left (data_right - data_left >= -N; padrão: 1). "
+            "Aumente se passar o extrato em --left."
+        ),
     )
-    run_parser.add_argument(
-        "--days-after", type=int, default=3, help="Dias permitidos depois da data base (3)."
+    policy_group.add_argument(
+        "--days-after",
+        type=int,
+        default=3,
+        help="Dias permitidos depois da data de --left (data_right - data_left <= +N; padrão: 3).",
     )
-    run_parser.add_argument(
+    policy_group.add_argument(
         "--calendar-mode",
         choices=("calendar", "business"),
         default="calendar",
         help="Contagem de janela de datas (padrão: calendar).",
     )
-    run_parser.add_argument(
+    policy_group.add_argument(
         "--max-residual-minor",
         type=int,
         default=0,
         help="Resíduo máximo em minor units (padrão: 0).",
     )
-    run_parser.add_argument(
+    policy_group.add_argument(
         "--tie-epsilon", type=int, default=0, help="Margem de empate em unidades de custo (0)."
     )
-    run_parser.add_argument(
+    policy_group.add_argument(
         "--fee-rule",
         action="append",
         default=None,
         metavar="NAME:RATE_BPS[:FIXED_MINOR]",
         help="Regra de taxa repetível (ex.: --fee-rule mdr:279 ou --fee-rule pix:0:50).",
     )
-    run_parser.add_argument(
+    policy_group.add_argument(
         "--rounding",
         choices=("half_up", "half_even", "floor", "ceiling"),
         default="half_up",
         help="Política de arredondamento de taxas (padrão: half_up).",
     )
-    run_parser.add_argument(
+    policy_group.add_argument(
         "--fee-order",
         choices=("before_sum", "after_sum"),
         default="before_sum",
         help="Ordem de cálculo de taxa em lotes (padrão: before_sum).",
     )
-    run_parser.add_argument(
+
+    budget_group = run_parser.add_argument_group("Orçamento")
+    budget_group.add_argument(
         "--max-group-size", type=int, default=6, help="Tamanho máximo de lote (padrão: 6)."
     )
-    run_parser.add_argument(
+    budget_group.add_argument(
         "--max-component-size",
         type=int,
         default=128,
         help="Tamanho máximo de componente (padrão: 128).",
     )
-    run_parser.add_argument(
+    budget_group.add_argument(
         "--max-search-nodes",
         type=int,
         default=50_000,
         help="Orçamento máximo de nós de busca por componente (padrão: 50000).",
     )
-    run_parser.add_argument(
+    budget_group.add_argument(
         "--component-timeout-ms",
         type=int,
         default=2_000,
         help="Tempo máximo em milissegundos por componente (padrão: 2000).",
     )
-    run_parser.add_argument("--seed", type=int, default=0, help="Seed de auditoria (padrão: 0).")
+    budget_group.add_argument("--seed", type=int, default=0, help="Seed de auditoria (padrão: 0).")
 
-    # Output & security options
-    run_parser.add_argument("--json-out", type=Path, default=None, help="Caminho de saída JSON.")
-    run_parser.add_argument("--html-out", type=Path, default=None, help="Caminho de saída HTML.")
-    run_parser.add_argument(
+    output_group = run_parser.add_argument_group("Saída")
+    output_group.add_argument("--json-out", type=Path, default=None, help="Caminho de saída JSON.")
+    output_group.add_argument("--html-out", type=Path, default=None, help="Caminho de saída HTML.")
+    output_group.add_argument(
         "--overwrite",
         action="store_true",
         default=False,
         help="Permite sobrescrever arquivos de saída existentes.",
     )
-    run_parser.add_argument(
+    output_group.add_argument(
         "--no-redact-html",
         action="store_true",
         default=False,
         help="Desliga redação de PII no relatório HTML (padrão: redação ativa).",
     )
-    run_parser.add_argument(
+    output_group.add_argument(
         "--base-dir",
         type=Path,
         default=None,
         help="Diretório-base opcional para confinar leitura e escrita.",
     )
-    run_parser.set_defaults(handler=_handle_run)
 
     bench_parser = subparsers.add_parser(
         "bench",
         help="Executa o benchmark sintético com gabarito e exibe métricas comparativas.",
+        epilog=_CLI_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     bench_parser.add_argument(
         "--seed",
@@ -1035,7 +1134,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--engine",
         choices=("global", "exact", "compare"),
         default="compare",
-        help="Motor a avaliar (padrão: compare).",
+        help="Motor a avaliar (padrão: compare; com --scale executa global).",
     )
     bench_parser.add_argument(
         "--fee-bps",
@@ -1086,7 +1185,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Diretório-base opcional para confinar escrita dos artefatos.",
     )
-    bench_parser.set_defaults(handler=_handle_bench)
 
     return parser
 
@@ -1108,19 +1206,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_bench(args)
         raise ConfigurationError("Unknown CLI subcommand", code="UNKNOWN_SUBCOMMAND")
     except ConfigurationError as err:
-        sys.stderr.write(f"[{err.code}] {err.message}\n")
+        sys.stderr.write(f"{_format_lastro_error(err)}\n")
         return EXIT_CONFIG_ERROR
     except (InputSecurityError, ResourceLimitError, CurrencyMismatchError) as err:
-        sys.stderr.write(f"[{err.code}] {err.message}\n")
+        sys.stderr.write(f"{_format_lastro_error(err)}\n")
         return EXIT_INPUT_OR_SECURITY_ERROR
     except InvariantViolationError as err:
-        sys.stderr.write(f"[{err.code}] {err.message}\n")
+        sys.stderr.write(f"{_format_lastro_error(err)}\n")
         return EXIT_INVARIANT_ERROR
     except LastroError as err:
-        sys.stderr.write(f"[{err.code}] {err.message}\n")
+        sys.stderr.write(f"{_format_lastro_error(err)}\n")
         return EXIT_INPUT_OR_SECURITY_ERROR
     except UnicodeError:
-        sys.stderr.write("[CSV_DECODE_ERROR] Falha na decodificação de texto da entrada\n")
+        sys.stderr.write("[INPUT_DECODE_ERROR] Falha na decodificação de texto da entrada\n")
         return EXIT_INPUT_OR_SECURITY_ERROR
     except FileNotFoundError:
         sys.stderr.write("[SOURCE_NOT_FOUND] Arquivo solicitado não encontrado\n")

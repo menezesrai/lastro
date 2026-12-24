@@ -1460,8 +1460,111 @@ class TestCliOfxAndBudgets:
         cap = capsys.readouterr()
         assert code == EXIT_OK
         assert cap.err == ""
+        assert "motor: global" in cap.out
         assert "sparse" in cap.out
         assert "20" in cap.out
+
+    def test_bench_scale_rejects_output_files_and_exact_engine(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        json_out = tmp_path / "scale.json"
+        code_json = main(["bench", "--scale", "--json-out", str(json_out)])
+        cap_json = capsys.readouterr()
+        assert code_json == EXIT_CONFIG_ERROR
+        assert "[SCALE_OUTPUT_UNSUPPORTED]" in cap_json.err
+        assert not json_out.exists()
+
+        html_out = tmp_path / "scale.html"
+        code_html = main(["bench", "--scale", "--html-out", str(html_out)])
+        cap_html = capsys.readouterr()
+        assert code_html == EXIT_CONFIG_ERROR
+        assert "[SCALE_OUTPUT_UNSUPPORTED]" in cap_html.err
+        assert not html_out.exists()
+
+        code_exact = main(["bench", "--scale", "--engine", "exact"])
+        cap_exact = capsys.readouterr()
+        assert code_exact == EXIT_CONFIG_ERROR
+        assert "[SCALE_ENGINE_UNSUPPORTED]" in cap_exact.err
+
+    def test_run_help_has_clear_groups_window_reference_and_examples(
+        self,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        assert main(["run", "--help"]) == EXIT_OK
+        out = capsys.readouterr().out
+        for group_name in (
+            "Entrada:",
+            "Colunas CSV:",
+            "Formato CSV:",
+            "Janela e taxas:",
+            "Orçamento:",
+            "Saída:",
+        ):
+            assert group_name in out
+        assert "data_right - data_left" in out
+        assert "Exemplos:" in out
+        assert "lado left" not in out
+        assert "lado right" not in out
+
+    def test_missing_required_columns_reports_side_and_roles_without_leaking_pii(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        left_csv = _write_text(
+            tmp_path / "left_secret.csv",
+            "data_ok,valor_ok,cliente_joao_silva\n2026-01-10,10.00,Joao Silva\n",
+        )
+        right_csv = _write_text(
+            tmp_path / "right_secret.csv",
+            "data_ok,valor_ok\n2026-01-10,10.00\n",
+        )
+        code = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--left-date-col",
+                "data_ok",
+                "--left-amount-col",
+                "valor_ok",
+                "--right-date-col",
+                "coluna_inexistente_cpf_12345678901",
+                "--right-amount-col",
+                "valor_ok",
+            ]
+        )
+        err = capsys.readouterr().err
+        assert code == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[MISSING_REQUIRED_COLUMNS]" in err
+        assert "lado=right" in err
+        assert "campos=booking_date" in err
+        assert "coluna_inexistente_cpf_12345678901" not in err
+        assert "cliente_joao_silva" not in err
+        assert "Joao Silva" not in err
+
+    def test_unhandled_unicode_error_reports_generic_input_decode_error(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        left_csv = _write_text(tmp_path / "u_l.csv", "date,amount\n2026-01-10,10.00\n")
+        right_csv = _write_text(tmp_path / "u_r.csv", "date,amount\n2026-01-10,10.00\n")
+
+        def _boom(_args: object) -> int:
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+        monkeypatch.setattr(sys.modules["lastro.cli.main"], "_handle_run", _boom)
+        code = main(["run", "--left", str(left_csv), "--right", str(right_csv)])
+        err = capsys.readouterr().err
+        assert code == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[INPUT_DECODE_ERROR]" in err
+        assert "[CSV_DECODE_ERROR]" not in err
 
 
 def test_cli_and_html_exporter_use_only_python_stdlib() -> None:

@@ -250,19 +250,6 @@ def _clean_identifier(
     return _clean_text(value, redact_pii=True)
 
 
-def _clean_optional_identifier(
-    value: str | None,
-    *,
-    redact_pii: bool,
-    trusted_record_ids: frozenset[str] = frozenset(),
-) -> str | None:
-    if value is None:
-        return None
-    return _clean_identifier(
-        value, redact_pii=redact_pii, trusted_record_ids=trusted_record_ids
-    )
-
-
 def _serialize_explanation(
     explanation: AmountExplanation,
     *,

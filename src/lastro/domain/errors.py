@@ -143,14 +143,7 @@ class InvariantViolationError(LastroError):
     default_code: ClassVar[str] = "INVARIANT_VIOLATION"
 
 
-class AdapterNotImplementedError(LastroError):
-    """Raised when a reserved adapter or future phase boundary is invoked prematurely."""
-
-    default_code: ClassVar[str] = "ADAPTER_NOT_IMPLEMENTED"
-
-
 __all__ = [
-    "AdapterNotImplementedError",
     "ConfigurationError",
     "CurrencyMismatchError",
     "InputSecurityError",
