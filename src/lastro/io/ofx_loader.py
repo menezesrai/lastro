@@ -139,6 +139,15 @@ _TXN_LEAF_TAGS: frozenset[str] = frozenset(
     }
 )
 _STATEMENT_LEAF_TAGS: frozenset[str] = frozenset({"CURDEF", "MKTGINFO"})
+_PLACEHOLDER_FITIDS: frozenset[str] = frozenset({"N/A", "NA", "NONE", "NULL", "-"})
+
+
+def _is_placeholder_fitid(normalized_fitid: str) -> bool:
+    """Return True when a normalized `<FITID>` is an obvious non-unique placeholder."""
+    upper = normalized_fitid.upper()
+    if upper in _PLACEHOLDER_FITIDS:
+        return True
+    return all(ch == "0" for ch in upper)
 
 _ENCODING_ALIASES: dict[str, str] = {
     "UTF-8": "utf-8-sig",
@@ -217,10 +226,12 @@ class OfxLoadOptions:
           cross-account collisions while preserving exact determinism across reimports.
         - When `use_fitid_as_strong_key=True`, `<FITID>` is present, **and** the statement
           block declares a non-empty `<ACCTID>` inside `<BANKACCTFROM>` / `<CCACCTFROM>`,
+          **and** the normalized `<FITID>` is unique within that statement block and not an
+          obvious placeholder (`0`, `000000`, `N/A`, `NA`, `NONE`, `NULL`, `-`),
           `strong_key` is emitted in the scoped opaque format
-          ``ofx:<account_scope_16hex>:<fitid_sha256_20hex>``. When `<ACCTID>` is missing
-          or blank, `strong_key` is kept as `None` so unscoped `<FITID>` values can never
-          break ties across unidentified accounts.
+          ``ofx:<account_scope_16hex>:<fitid_sha256_20hex>``. Otherwise `strong_key` is
+          kept as `None` so unscoped, repeated, or placeholder `<FITID>` values can never
+          trigger spurious conflicts or break ties across transactions.
     """
 
     default_currency: CurrencyCode | None = None
@@ -284,6 +295,7 @@ class _RawOfxTransaction:
     txn_index: int
     account_scope: str
     has_account_scope: bool
+    fitid_is_unique_in_statement: bool
     block_curdef: str | None
     txn_cursym: str | None
     fields: dict[str, str]
@@ -635,12 +647,27 @@ class _OfxDocumentBuilder:
             )
             acct_id_norm = normalize_optional_identifier(block.account_fields.get("ACCTID"))
             has_account_scope = acct_id_norm is not None
+            fitid_counts: dict[str, int] = {}
             for pending in block.pending_txns:
+                if pending.exceeded_field == "FITID":
+                    continue
+                norm_fitid = normalize_optional_identifier(pending.fields.get("FITID"))
+                if norm_fitid is not None:
+                    fitid_counts[norm_fitid] = fitid_counts.get(norm_fitid, 0) + 1
+
+            for pending in block.pending_txns:
+                norm_fitid = (
+                    None
+                    if pending.exceeded_field == "FITID"
+                    else normalize_optional_identifier(pending.fields.get("FITID"))
+                )
+                fitid_is_unique = norm_fitid is not None and fitid_counts.get(norm_fitid, 0) == 1
                 transactions.append(
                     _RawOfxTransaction(
                         txn_index=pending.txn_index,
                         account_scope=account_scope,
                         has_account_scope=has_account_scope,
+                        fitid_is_unique_in_statement=fitid_is_unique,
                         block_curdef=block.curdef,
                         txn_cursym=pending.txn_cursym,
                         fields=pending.fields,
@@ -1874,9 +1901,13 @@ class OfxRecordLoader:
         )
 
         strong_key: str | None = None
-        if self._options.use_fitid_as_strong_key and raw_txn.has_account_scope:
+        if (
+            self._options.use_fitid_as_strong_key
+            and raw_txn.has_account_scope
+            and raw_txn.fitid_is_unique_in_statement
+        ):
             normalized_fitid = normalize_optional_identifier(fields.get("FITID"))
-            if normalized_fitid is not None:
+            if normalized_fitid is not None and not _is_placeholder_fitid(normalized_fitid):
                 fitid_digest = hashlib.sha256(normalized_fitid.encode("utf-8")).hexdigest()[:20]
                 strong_key = f"ofx:{raw_txn.account_scope}:{fitid_digest}"
 

@@ -1492,3 +1492,138 @@ class TestOfxXmlNestedElementsInScalars:
         assert rec.money.amount_minor == 12_500
         assert rec.strong_key is not None
         assert _SCOPED_STRONG_KEY_RE.match(rec.strong_key)
+
+
+class TestOfxRepeatedAndPlaceholderFitid:
+    @pytest.mark.parametrize("fmt", ["sgml", "xml"])
+    def test_repeated_and_placeholder_fitids_not_promoted_while_unique_valid_preserved(
+        self, tmp_path: Path, fmt: str
+    ) -> None:
+        txns = [
+            ("100.00", "000000", "REP ZERO 1"),
+            ("200.00", "000000", "REP ZERO 2"),
+            ("300.00", "0", "SHORT ZERO 1"),
+            ("400.00", "0", "SHORT ZERO 2"),
+            ("500.00", "DUP-NONZERO", "DUP 1"),
+            ("600.00", "DUP-NONZERO", "DUP 2"),
+            ("700.00", "0000", "SINGLE ZEROS"),
+            ("800.00", "N/A", "PLACEHOLDER NA SLASH"),
+            ("900.00", "na", "PLACEHOLDER NA LOWER"),
+            ("1000.00", "None", "PLACEHOLDER NONE"),
+            ("1100.00", "NULL", "PLACEHOLDER NULL"),
+            ("1200.00", "-", "PLACEHOLDER DASH"),
+            ("1300.00", "VALID-001", "UNIQUE VALID 1"),
+            ("1400.00", "VALID-002", "UNIQUE VALID 2"),
+        ]
+
+        def _render(items: list[tuple[str, str, str]]) -> str:
+            if fmt == "xml":
+                body = "".join(
+                    f"<STMTTRN><DTPOSTED>20260504</DTPOSTED><TRNAMT>{amt}</TRNAMT>"
+                    f"<FITID>{fid}</FITID><MEMO>{memo}</MEMO></STMTTRN>"
+                    for amt, fid, memo in items
+                )
+                return (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL</CURDEF>"
+                    "<BANKACCTFROM><BANKID>001</BANKID><ACCTID>12345678-9</ACCTID></BANKACCTFROM>"
+                    f"<BANKTRANLIST>{body}</BANKTRANLIST>"
+                    "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"
+                )
+            body = "".join(
+                f"<STMTTRN>\r\n<DTPOSTED>20260504\r\n<TRNAMT>{amt}\r\n"
+                f"<FITID>{fid}\r\n<MEMO>{memo}\r\n</STMTTRN>\r\n"
+                for amt, fid, memo in items
+            )
+            return (
+                _ofx_v1_header(encoding="UTF-8", charset="UTF-8")
+                + "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL\r\n"
+                + "<BANKACCTFROM><BANKID>001\r\n<ACCTID>12345678-9\r\n</BANKACCTFROM>\r\n"
+                + f"<BANKTRANLIST>\r\n{body}</BANKTRANLIST>\r\n"
+                + "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"
+            )
+
+        p1 = tmp_path / f"fitids_{fmt}_1.ofx"
+        p2 = tmp_path / f"fitids_{fmt}_2.ofx"
+        p1.write_text(_render(txns), encoding="utf-8")
+        p2.write_text(_render(list(reversed(txns))), encoding="utf-8")
+
+        loader = OfxRecordLoader(OfxLoadOptions(use_fitid_as_strong_key=True))
+        cfg = ReconciliationConfig()
+        out1 = loader.load(p1, side=Side.LEFT, config=cfg)
+        out2 = loader.load(p2, side=Side.LEFT, config=cfg)
+
+        assert out1.quarantined == ()
+        assert len(out1.records) == len(txns)
+        assert sorted(r.record_id for r in out1.records) == sorted(
+            r.record_id for r in out2.records
+        )
+
+        by_amount = {r.money.amount_minor: r for r in out1.records}
+        for amt_minor in (130_000, 140_000):
+            rec = by_amount[amt_minor]
+            assert rec.strong_key is not None
+            assert _SCOPED_STRONG_KEY_RE.match(rec.strong_key)
+        assert by_amount[130_000].strong_key != by_amount[140_000].strong_key
+
+        for amt_minor in (
+            10_000,
+            20_000,
+            30_000,
+            40_000,
+            50_000,
+            60_000,
+            70_000,
+            80_000,
+            90_000,
+            100_000,
+            110_000,
+            120_000,
+        ):
+            rec = by_amount[amt_minor]
+            assert rec.strong_key is None
+            assert rec.record_id.startswith("left-")
+            assert rec.provenance is not None
+            assert len(rec.provenance.raw_fingerprint_sha256) == 64
+
+    def test_repeated_fitid_in_bb_style_ofx_reconciles_without_strong_key_conflict(
+        self, tmp_path: Path
+    ) -> None:
+        ofx_path = tmp_path / "bb_repeated.ofx"
+        ofx_path.write_text(
+            _ofx_v1_header(encoding="UTF-8", charset="UTF-8")
+            + "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL\r\n"
+            + "<BANKACCTFROM><BANKID>001\r\n<ACCTID>12345678-9\r\n</BANKACCTFROM>\r\n"
+            + "<BANKTRANLIST>\r\n"
+            + "<STMTTRN><DTPOSTED>20260504<TRNAMT>1250.00<FITID>000000<MEMO>PIX A</STMTTRN>\r\n"
+            + "<STMTTRN><DTPOSTED>20260504<TRNAMT>-350.45<FITID>0<MEMO>BOL B</STMTTRN>\r\n"
+            + "<STMTTRN><DTPOSTED>20260506<TRNAMT>2400.00<FITID>000000<MEMO>TED C</STMTTRN>\r\n"
+            + "<STMTTRN><DTPOSTED>20260508<TRNAMT>540.30<FITID>0<MEMO>PIX D</STMTTRN>\r\n"
+            + "</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+            encoding="utf-8",
+        )
+        other_ofx = tmp_path / "counterpart.ofx"
+        other_ofx.write_text(
+            _ofx_v1_header(encoding="UTF-8", charset="UTF-8")
+            + "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL\r\n"
+            + "<BANKACCTFROM><BANKID>001\r\n<ACCTID>12345678-9\r\n</BANKACCTFROM>\r\n"
+            + "<BANKTRANLIST>\r\n"
+            + "<STMTTRN><DTPOSTED>20260504<TRNAMT>1250.00<MEMO>PIX A</STMTTRN>\r\n"
+            + "<STMTTRN><DTPOSTED>20260504<TRNAMT>-350.45<MEMO>BOL B</STMTTRN>\r\n"
+            + "<STMTTRN><DTPOSTED>20260506<TRNAMT>2400.00<MEMO>TED C</STMTTRN>\r\n"
+            + "<STMTTRN><DTPOSTED>20260508<TRNAMT>540.30<MEMO>PIX D</STMTTRN>\r\n"
+            + "</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+            encoding="utf-8",
+        )
+        cfg = ReconciliationConfig()
+        loader = OfxRecordLoader(OfxLoadOptions(use_fitid_as_strong_key=True))
+        left_out = loader.load(ofx_path, side=Side.LEFT, config=cfg)
+        right_out = loader.load(other_ofx, side=Side.RIGHT, config=cfg)
+
+        assert all(r.strong_key is None for r in left_out.records)
+        result = global_pipeline().run(left_out.records, right_out.records, cfg)
+        assert result.metrics.confirmed_groups == 4
+        assert result.metrics.ambiguous_cases == 0
+        assert not any(c.kind is AmbiguityKind.STRONG_KEY_CONFLICT for c in result.ambiguous)
+        assert result.metrics.left_unmatched == 0
+        assert result.metrics.right_unmatched == 0

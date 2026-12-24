@@ -498,3 +498,124 @@ class TestCsvSecurityAndStructuralControls:
         )
         out_skipped = CsvRecordLoader(skip_opts).load(with_blank, side=Side.LEFT, config=cfg)
         assert [r.money.amount_minor for r in out_skipped.records] == [1_000, 2_000]
+
+
+class TestCsvSkipRowsAndTimezoneOption:
+    def test_skip_rows_rejects_bool_and_negative_values(self) -> None:
+        for bad_value in (-1, -10, True, False):
+            with pytest.raises(ConfigurationError) as exc_info:
+                CsvLoadOptions(default_currency=BRL, skip_rows=bad_value)
+            assert exc_info.value.code == "INVALID_SKIP_ROWS"
+
+    def test_skip_rows_reads_bank_metadata_csv_and_preserves_physical_row_numbers(
+        self, tmp_path: Path
+    ) -> None:
+        # Banco Inter / Itaú style: 3 metadata lines + 1 blank line + header on line 5.
+        inter_csv = _write_csv(
+            tmp_path / "inter_extrato.csv",
+            (
+                "Extrato Conta Corrente\n"
+                "Conta;12345678-9\n"
+                "Período;01/05/2026 a 31/05/2026\n"
+                "\n"
+                "Data Lançamento;Descrição;Valor\n"
+                "30/04/2026;Saldo Anterior;\n"
+                "04/05/2026;PIX recebido;1.450,00\n"
+                "05/05/2026;Pagamento;-230,90\n"
+            ),
+            encoding="cp1252",
+        )
+        options = CsvLoadOptions(
+            columns=CsvColumnMapping(
+                booking_date="Data Lançamento",
+                amount="Valor",
+                description="Descrição",
+            ),
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.BR,
+            date_mode=DateFormatMode.BR,
+            encoding="cp1252",
+            skip_rows=4,
+            strict=False,
+            base_dir=tmp_path,
+        )
+        out = CsvRecordLoader(options).load(
+            inter_csv, side=Side.LEFT, config=ReconciliationConfig()
+        )
+
+        assert len(out.records) == 2
+        assert [r.money.amount_minor for r in out.records] == [145_000, -23_090]
+        assert out.records[0].provenance is not None
+        assert out.records[0].provenance.row_number == 7
+        assert out.records[1].provenance is not None
+        assert out.records[1].provenance.row_number == 8
+
+        assert len(out.quarantined) == 1
+        assert out.quarantined[0].row_number == 6
+        assert out.quarantined[0].error_code == "EMPTY_AMOUNT"
+
+    def test_skip_rows_with_utf8_bom_short_file_and_row_limit(self, tmp_path: Path) -> None:
+        bom_csv = _write_csv(
+            tmp_path / "bom_meta.csv",
+            "Relatório Financeiro\nGerado em 2026-05-01\nbooking_date,amount\n2026-05-04,100.00\n",
+            encoding="utf-8-sig",
+        )
+        opts_ok = CsvLoadOptions(
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.ISO,
+            date_mode=DateFormatMode.ISO,
+            encoding="utf-8-sig",
+            skip_rows=2,
+            base_dir=tmp_path,
+        )
+        out = CsvRecordLoader(opts_ok).load(bom_csv, side=Side.LEFT, config=ReconciliationConfig())
+        assert len(out.records) == 1
+        assert out.records[0].money == Money(10_000, BRL)
+        assert out.records[0].provenance is not None
+        assert out.records[0].provenance.row_number == 4
+
+        short_csv = _write_csv(tmp_path / "short.csv", "meta1\nmeta2\n")
+        opts_too_many = CsvLoadOptions(
+            default_currency=BRL,
+            skip_rows=4,
+            base_dir=tmp_path,
+        )
+        with pytest.raises(InputSecurityError) as short_exc:
+            CsvRecordLoader(opts_too_many).load(
+                short_csv, side=Side.LEFT, config=ReconciliationConfig()
+            )
+        assert short_exc.value.code == "INVALID_CSV_HEADER"
+
+        opts_exact_eof = CsvLoadOptions(
+            default_currency=BRL,
+            skip_rows=2,
+            base_dir=tmp_path,
+        )
+        with pytest.raises(InputSecurityError) as eof_exc:
+            CsvRecordLoader(opts_exact_eof).load(
+                short_csv, side=Side.LEFT, config=ReconciliationConfig()
+            )
+        assert eof_exc.value.code == "MISSING_CSV_HEADER"
+
+        capped_cfg = ReconciliationConfig(budgets=ResourceBudgets(max_rows_per_side=3))
+        with pytest.raises(ResourceLimitError) as cap_exc:
+            CsvRecordLoader(opts_too_many).load(bom_csv, side=Side.LEFT, config=capped_cfg)
+        assert cap_exc.value.code == "ROW_COUNT_LIMIT_EXCEEDED"
+
+    def test_csv_load_options_timezone_name_converts_aware_timestamps(
+        self, tmp_path: Path
+    ) -> None:
+        csv_path = _write_csv(
+            tmp_path / "tz.csv",
+            "booking_date,amount\n2026-03-16T01:30:00Z,50.00\n",
+        )
+        opts = CsvLoadOptions(
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.ISO,
+            date_mode=DateFormatMode.AUTO,
+            timezone_name="America/Sao_Paulo",
+            base_dir=tmp_path,
+        )
+        out = CsvRecordLoader(opts).load(csv_path, side=Side.LEFT, config=ReconciliationConfig())
+        assert len(out.records) == 1
+        assert out.records[0].booking_date == date(2026, 3, 15)

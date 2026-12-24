@@ -122,6 +122,7 @@ class CsvLoadOptions:
     date_mode: DateFormatMode = DateFormatMode.AUTO
     custom_date_format: str | None = None
     allow_naive_timestamps: bool = False
+    timezone_name: str | None = None
     tz_offset: timezone | None = None
     decimal_places: int | None = None
     allow_currency_symbol: bool = True
@@ -131,6 +132,7 @@ class CsvLoadOptions:
     encoding: str = "utf-8-sig"
     fallback_encodings: tuple[str, ...] = ()
     strict: bool = True
+    skip_rows: int = 0
     skip_blank_rows: bool = False
     base_dir: Path | None = None
     allow_symlinks: bool = False
@@ -159,8 +161,29 @@ class CsvLoadOptions:
             )
         if not isinstance(self.allow_naive_timestamps, bool):
             raise ConfigurationError("allow_naive_timestamps must be bool")
+        if self.timezone_name is not None:
+            require_non_empty_str(self.timezone_name, "timezone_name", use_config_error=True)
+            if (
+                _CONTROL_CHAR_RE.search(self.timezone_name) is not None
+                or ".." in self.timezone_name
+            ):
+                raise ConfigurationError(
+                    "timezone_name contains forbidden characters",
+                    code="INVALID_TIMEZONE",
+                    safe_context={"field": "timezone_name"},
+                )
         if self.tz_offset is not None and not isinstance(self.tz_offset, timezone):
             raise ConfigurationError("tz_offset must be datetime.timezone or None")
+        if (
+            isinstance(self.skip_rows, bool)
+            or not isinstance(self.skip_rows, int)
+            or self.skip_rows < 0
+        ):
+            raise ConfigurationError(
+                "skip_rows must be a non-negative integer",
+                code="INVALID_SKIP_ROWS",
+                safe_context={"field": "skip_rows"},
+            )
         if self.decimal_places is not None:
             require_strict_int(
                 self.decimal_places, "decimal_places", minimum=0, maximum=6, use_config_error=True
@@ -486,7 +509,26 @@ class CsvRecordLoader:
             with resolved_path.open(
                 "r", encoding=chosen_encoding, newline="", errors="strict"
             ) as fh:
-                first_line = fh.readline(self._options.max_field_chars * 16)
+                max_line_chars = self._options.max_field_chars * 16
+                skipped_lines = 0
+                for _ in range(self._options.skip_rows):
+                    check_row_count(skipped_lines + 1, config.budgets.max_rows_per_side)
+                    skipped_raw = fh.readline(max_line_chars)
+                    if not skipped_raw:
+                        raise InputSecurityError(
+                            "CSV file has fewer lines than configured skip_rows",
+                            code="INVALID_CSV_HEADER",
+                            safe_context={"side": side.value, "skip_rows": self._options.skip_rows},
+                        )
+                    while not skipped_raw.endswith(("\n", "\r")):
+                        chunk = fh.readline(max_line_chars)
+                        if not chunk:
+                            break
+                        skipped_raw = chunk
+                    skipped_lines += 1
+
+                header_offset = fh.tell()
+                first_line = fh.readline(max_line_chars)
                 if not first_line or not first_line.strip():
                     raise InputSecurityError(
                         "CSV file is missing a header row",
@@ -502,8 +544,9 @@ class CsvRecordLoader:
                         side=side,
                     )
                 )
-                fh.seek(0)
+                fh.seek(header_offset)
                 reader = csv.reader(fh, delimiter=delimiter, strict=True)
+                header_row_number = skipped_lines + 1
                 try:
                     raw_header = next(reader)
                 except StopIteration as exc:
@@ -516,7 +559,7 @@ class CsvRecordLoader:
                     raise InputSecurityError(
                         "Malformed CSV header syntax",
                         code="INVALID_CSV_HEADER",
-                        safe_context={"side": side.value, "row_number": 1},
+                        safe_context={"side": side.value, "row_number": header_row_number},
                     ) from exc
 
                 headers, header_index = self._validate_header(
@@ -532,6 +575,8 @@ class CsvRecordLoader:
                     side=side,
                     source_name=source_name,
                     config=config,
+                    header_row_number=header_row_number,
+                    skipped_rows=skipped_lines,
                 )
         except LastroError:
             raise
@@ -631,6 +676,8 @@ class CsvRecordLoader:
         side: Side,
         source_name: str,
         config: ReconciliationConfig,
+        header_row_number: int = 1,
+        skipped_rows: int = 0,
     ) -> tuple[list[CanonicalRecord], list[QuarantineRecord]]:
         records: list[CanonicalRecord] = []
         quarantined: list[QuarantineRecord] = []
@@ -638,7 +685,7 @@ class CsvRecordLoader:
         seen_explicit_ids: set[str] = set()
         expected_col_count = len(headers)
         data_row_count = 0
-        row_number = 1  # Header is row 1; first data row is row 2.
+        row_number = header_row_number  # Header is row 1 + skip_rows; first data row follows.
 
         while True:
             row_number += 1
@@ -658,7 +705,7 @@ class CsvRecordLoader:
                 continue
 
             data_row_count += 1
-            check_row_count(data_row_count, config.budgets.max_rows_per_side)
+            check_row_count(skipped_rows + data_row_count, config.budgets.max_rows_per_side)
 
             if len(raw_row) == expected_col_count:
                 raw_fingerprint = build_raw_fingerprint(
@@ -828,12 +875,13 @@ class CsvRecordLoader:
             ) from exc
 
         # 4. Booking date
+        effective_timezone = self._options.timezone_name or config.window.timezone_name
         raw_booking_date = raw_row[header_index[cols.booking_date]]
         try:
             booking_date = parse_date(
                 raw_booking_date,
                 mode=self._options.date_mode,
-                timezone_name=config.window.timezone_name,
+                timezone_name=effective_timezone,
                 tz_offset=self._options.tz_offset,
                 custom_format=self._options.custom_date_format,
                 allow_naive_timestamp=self._options.allow_naive_timestamps,
@@ -854,7 +902,7 @@ class CsvRecordLoader:
                     value_date = parse_date(
                         raw_value_date,
                         mode=self._options.date_mode,
-                        timezone_name=config.window.timezone_name,
+                        timezone_name=effective_timezone,
                         tz_offset=self._options.tz_offset,
                         custom_format=self._options.custom_date_format,
                         allow_naive_timestamp=self._options.allow_naive_timestamps,

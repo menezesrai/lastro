@@ -1566,6 +1566,318 @@ class TestCliOfxAndBudgets:
         assert "[INPUT_DECODE_ERROR]" in err
         assert "[CSV_DECODE_ERROR]" not in err
 
+    def test_cli_ofx_repeated_fitid_and_no_ofx_fitid_key_flag(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        bb_ofx = _write_text(
+            tmp_path / "bb.ofx",
+            "OFXHEADER:100\r\nDATA:OFXSGML\r\nVERSION:102\r\nSECURITY:NONE\r\n"
+            "ENCODING:UTF-8\r\nCHARSET:UTF-8\r\nCOMPRESSION:NONE\r\n"
+            "OLDFILEUID:NONE\r\nNEWFILEUID:NONE\r\n\r\n"
+            "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL\r\n"
+            "<BANKACCTFROM><BANKID>001\r\n<ACCTID>12345678-9\r\n</BANKACCTFROM>\r\n"
+            "<BANKTRANLIST>\r\n"
+            "<STMTTRN><DTPOSTED>20260504<TRNAMT>1250.00<FITID>000000<MEMO>PIX A</STMTTRN>\r\n"
+            "<STMTTRN><DTPOSTED>20260504<TRNAMT>-350.45<FITID>0<MEMO>BOL B</STMTTRN>\r\n"
+            "<STMTTRN><DTPOSTED>20260506<TRNAMT>2400.00<FITID>000000<MEMO>TED C</STMTTRN>\r\n"
+            "<STMTTRN><DTPOSTED>20260508<TRNAMT>540.30<FITID>0<MEMO>PIX D</STMTTRN>\r\n"
+            "</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+        )
+        bling_csv = _write_text(
+            tmp_path / "bling.csv",
+            "date;amount;description\n"
+            "04/05/2026;1.250,00;PIX A\n"
+            "04/05/2026;-350,45;BOL B\n"
+            "06/05/2026;2.400,00;TED C\n"
+            "08/05/2026;540,30;PIX D\n",
+        )
+        json_out = tmp_path / "bb_out.json"
+        code = main(
+            [
+                "run",
+                "--left",
+                str(bling_csv),
+                "--right",
+                str(bb_ofx),
+                "--left-date-format",
+                "br",
+                "--json-out",
+                str(json_out),
+            ]
+        )
+        cap = capsys.readouterr()
+        assert code == EXIT_OK
+        assert cap.err == ""
+        payload = json.loads(json_out.read_text(encoding="utf-8"))
+        assert payload["metrics"]["confirmed_groups"] == 4
+        assert payload["metrics"]["ambiguous_cases"] == 0
+
+        # --no-ofx-fitid-key disables FITID strong_key promotion even for unique valid FITIDs.
+        ofx_a = _write_text(
+            tmp_path / "ofx_a.ofx",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL</CURDEF>"
+            "<BANKACCTFROM><BANKID>001</BANKID><ACCTID>999</ACCTID></BANKACCTFROM>"
+            "<BANKTRANLIST>"
+            "<STMTTRN><DTPOSTED>20260504</DTPOSTED><TRNAMT>100.00</TRNAMT>"
+            "<FITID>UNIQUE-A</FITID><MEMO>X</MEMO></STMTTRN>"
+            "</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+        )
+        ofx_b = _write_text(
+            tmp_path / "ofx_b.ofx",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL</CURDEF>"
+            "<BANKACCTFROM><BANKID>001</BANKID><ACCTID>999</ACCTID></BANKACCTFROM>"
+            "<BANKTRANLIST>"
+            "<STMTTRN><DTPOSTED>20260504</DTPOSTED><TRNAMT>100.00</TRNAMT>"
+            "<FITID>UNIQUE-B</FITID><MEMO>X</MEMO></STMTTRN>"
+            "</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+        )
+        json_no_key = tmp_path / "no_fitid_key.json"
+        code_no_key = main(
+            [
+                "run",
+                "--left",
+                str(ofx_a),
+                "--right",
+                str(ofx_b),
+                "--no-ofx-fitid-key",
+                "--json-out",
+                str(json_no_key),
+            ]
+        )
+        cap_nk = capsys.readouterr()
+        assert code_no_key == EXIT_OK
+        assert cap_nk.err == ""
+        nk_payload = json.loads(json_no_key.read_text(encoding="utf-8"))
+        assert nk_payload["metrics"]["confirmed_groups"] == 1
+        assert nk_payload["metrics"]["ambiguous_cases"] == 0
+
+    def test_cli_skip_rows_for_inter_style_csv_and_negative_validation(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        inter_csv = tmp_path / "inter.csv"
+        inter_csv.write_bytes(
+            (
+                "Extrato Conta Corrente\n"
+                "Conta;12345678-9\n"
+                "Período;01/05/2026 a 31/05/2026\n"
+                "\n"
+                "Data Lançamento;Histórico;Descrição;Valor;Saldo\n"
+                "30/04/2026;Saldo Anterior;;;1.000,00\n"
+                "04/05/2026;PIX recebido;Studio Bela Arte;1.450,00;2.450,00\n"
+                "05/05/2026;Pagamento;Energia;-230,90;2.219,10\n"
+            ).encode("cp1252")
+        )
+        planilha_csv = tmp_path / "planilha.csv"
+        planilha_csv.write_bytes(
+            (
+                "Data;Fornecedor/Cliente;Valor (R$)\n"
+                "04/05/2026;Studio Bela Arte;R$ 1.450,00\n"
+                "05/05/2026;Energia;(230,90)\n"
+            ).encode("cp1252")
+        )
+        json_out = tmp_path / "inter_out.json"
+        code = main(
+            [
+                "run",
+                "--left",
+                str(inter_csv),
+                "--right",
+                str(planilha_csv),
+                "--left-date-col",
+                "Data Lançamento",
+                "--left-amount-col",
+                "Valor",
+                "--left-desc-col",
+                "Descrição",
+                "--right-date-col",
+                "Data",
+                "--right-amount-col",
+                "Valor (R$)",
+                "--right-desc-col",
+                "Fornecedor/Cliente",
+                "--left-skip-rows",
+                "4",
+                "--encoding",
+                "cp1252",
+                "--date-format",
+                "br",
+                "--permissive",
+                "--json-out",
+                str(json_out),
+            ]
+        )
+        cap = capsys.readouterr()
+        assert code == EXIT_OK
+        assert cap.err == ""
+        payload = json.loads(json_out.read_text(encoding="utf-8"))
+        assert payload["metrics"]["confirmed_groups"] == 2
+        assert payload["metrics"]["quarantined_total"] == 1
+        assert payload["quarantined"][0]["row_number"] == 6
+        assert payload["quarantined"][0]["error_code"] == "EMPTY_AMOUNT"
+
+        code_neg = main(
+            [
+                "run",
+                "--left",
+                str(inter_csv),
+                "--right",
+                str(planilha_csv),
+                "--skip-rows",
+                "-1",
+            ]
+        )
+        err_neg = capsys.readouterr().err
+        assert code_neg == EXIT_CONFIG_ERROR
+        assert "[INVALID_SKIP_ROWS]" in err_neg
+
+    def test_cli_allow_naive_timestamps_and_timezone(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        stripe_csv = _write_text(
+            tmp_path / "stripe.csv",
+            "created,amount,description\n2026-04-06 10:15:00,100.00,Plano Mensal\n",
+        )
+        bank_csv = _write_text(
+            tmp_path / "bank.csv",
+            "date,amount,description\n2026-04-08,96.01,Liquidacao Stripe\n",
+        )
+        base_args = [
+            "run",
+            "--left",
+            str(stripe_csv),
+            "--right",
+            str(bank_csv),
+            "--left-date-col",
+            "created",
+            "--fee-rule",
+            "stripe:399",
+        ]
+
+        code_strict = main(base_args)
+        err_strict = capsys.readouterr().err
+        assert code_strict == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[NAIVE_TIMESTAMP_NOT_ALLOWED]" in err_strict
+
+        json_out = tmp_path / "stripe_ok.json"
+        code_allowed = main([*base_args, "--allow-naive-timestamps", "--json-out", str(json_out)])
+        cap_ok = capsys.readouterr()
+        assert code_allowed == EXIT_OK
+        assert cap_ok.err == ""
+        payload = json.loads(json_out.read_text(encoding="utf-8"))
+        assert payload["metrics"]["confirmed_groups"] == 1
+
+        # --timezone converts aware timestamps consistently on both CSV and OFX.
+        tz_left = _write_text(
+            tmp_path / "tz_left.csv",
+            "date,amount\n2026-03-16T01:30:00Z,250.00\n",
+        )
+        tz_right = _write_text(
+            tmp_path / "tz_right.csv",
+            "date,amount\n2026-03-15,250.00\n",
+        )
+        tz_out = tmp_path / "tz_ok.json"
+        code_tz = main(
+            [
+                "run",
+                "--left",
+                str(tz_left),
+                "--right",
+                str(tz_right),
+                "--days-before",
+                "0",
+                "--days-after",
+                "0",
+                "--timezone",
+                "America/Sao_Paulo",
+                "--json-out",
+                str(tz_out),
+            ]
+        )
+        cap_tz = capsys.readouterr()
+        assert code_tz == EXIT_OK
+        assert cap_tz.err == ""
+        assert json.loads(tz_out.read_text(encoding="utf-8"))["metrics"]["confirmed_groups"] == 1
+
+    def test_cli_per_side_encoding_utf8_vs_cp1252(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        left_utf8 = tmp_path / "erp_utf8.csv"
+        left_utf8.write_bytes(
+            "Data;Valor;Descrição\n15/05/2026;1.250,00;Padaria São José — Café\n".encode()
+        )
+        right_cp1252 = tmp_path / "extrato_cp1252.csv"
+        right_cp1252.write_bytes(
+            "Data;Valor;Descrição\n15/05/2026;1.250,00;Padaria São José — Café\n".encode("cp1252")
+        )
+        json_out = tmp_path / "enc_out.json"
+        code = main(
+            [
+                "run",
+                "--left",
+                str(left_utf8),
+                "--right",
+                str(right_cp1252),
+                "--date-col",
+                "Data",
+                "--amount-col",
+                "Valor",
+                "--desc-col",
+                "Descrição",
+                "--date-format",
+                "br",
+                "--left-encoding",
+                "utf-8",
+                "--right-encoding",
+                "cp1252",
+                "--json-out",
+                str(json_out),
+            ]
+        )
+        cap = capsys.readouterr()
+        assert code == EXIT_OK
+        assert cap.err == ""
+        payload = json.loads(json_out.read_text(encoding="utf-8"))
+        assert payload["metrics"]["confirmed_groups"] == 1
+
+    def test_cli_ambiguous_date_format_reports_side_and_hint_without_leaking_pii(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        iso_csv = _write_text(tmp_path / "iso.csv", "date,amount\n2026-04-05,100.00\n")
+        slash_csv = _write_text(
+            tmp_path / "slash.csv",
+            "date,amount,description\n05/04/2026,100.00,PIX João CPF 123.456.789-01\n",
+        )
+
+        code_right = main(["run", "--left", str(iso_csv), "--right", str(slash_csv)])
+        err_right = capsys.readouterr().err
+        assert code_right == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[AMBIGUOUS_DATE_FORMAT]" in err_right
+        assert "lado=right" in err_right
+        assert "use --date-format br|us ou --left-date-format/--right-date-format" in err_right
+        assert "05/04/2026" not in err_right
+        assert "123.456.789-01" not in err_right
+        assert "João" not in err_right
+
+        code_left = main(["run", "--left", str(slash_csv), "--right", str(iso_csv)])
+        err_left = capsys.readouterr().err
+        assert code_left == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[AMBIGUOUS_DATE_FORMAT]" in err_left
+        assert "lado=left" in err_left
+        assert "use --date-format br|us ou --left-date-format/--right-date-format" in err_left
+        assert "05/04/2026" not in err_left
+
 
 def test_cli_and_html_exporter_use_only_python_stdlib() -> None:
     """Enforce zero external runtime dependencies in CLI and HTML exporter modules."""

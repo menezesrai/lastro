@@ -209,6 +209,7 @@ def _load_side_ofx(
     default_currency: CurrencyCode,
     encoding: str | None,
     strict: bool,
+    use_fitid_as_strong_key: bool,
     base_dir: Path | None,
 ) -> LoadOutput:
     options = OfxLoadOptions(
@@ -216,6 +217,7 @@ def _load_side_ofx(
         timezone_name=config.window.timezone_name,
         encoding=encoding,
         strict=strict,
+        use_fitid_as_strong_key=use_fitid_as_strong_key,
         base_dir=base_dir,
     )
     return OfxRecordLoader(options).load(path, side=side, config=config)
@@ -231,8 +233,11 @@ def _load_side_csv(
     default_currency: CurrencyCode,
     decimal_convention: DecimalConvention,
     date_mode: DateFormatMode,
+    allow_naive_timestamps: bool,
+    timezone_name: str,
     delimiter: str | None,
     encoding: str,
+    skip_rows: int,
     strict: bool,
     base_dir: Path | None,
 ) -> LoadOutput:
@@ -241,8 +246,11 @@ def _load_side_csv(
         default_currency=default_currency,
         decimal_convention=decimal_convention,
         date_mode=date_mode,
+        allow_naive_timestamps=allow_naive_timestamps,
+        timezone_name=timezone_name,
         delimiter=delimiter,
         encoding=encoding,
+        skip_rows=skip_rows,
         strict=strict,
         base_dir=base_dir,
     )
@@ -412,6 +420,7 @@ def _handle_run(args: argparse.Namespace) -> int:
             days_before=args.days_before,
             days_after=args.days_after,
             calendar_mode=_CALENDAR_MODE_MAP[args.calendar_mode],
+            timezone_name=args.timezone,
         ),
         tolerance=TolerancePolicy(
             max_residual_minor=args.max_residual_minor,
@@ -488,7 +497,21 @@ def _handle_run(args: argparse.Namespace) -> int:
     )
 
     strict_mode = not args.permissive
-    csv_encoding = args.encoding if args.encoding is not None else "utf-8-sig"
+    use_fitid_as_strong_key = not args.no_ofx_fitid_key
+    left_skip_rows = args.left_skip_rows if args.left_skip_rows is not None else args.skip_rows
+    right_skip_rows = args.right_skip_rows if args.right_skip_rows is not None else args.skip_rows
+    for skip_val in (args.skip_rows, left_skip_rows, right_skip_rows):
+        if isinstance(skip_val, bool) or not isinstance(skip_val, int) or skip_val < 0:
+            raise ConfigurationError(
+                "skip_rows must be a non-negative integer",
+                code="INVALID_SKIP_ROWS",
+                safe_context={"field": "skip_rows"},
+            )
+
+    left_encoding = args.left_encoding if args.left_encoding is not None else args.encoding
+    right_encoding = args.right_encoding if args.right_encoding is not None else args.encoding
+    left_csv_encoding = left_encoding if left_encoding is not None else "utf-8-sig"
+    right_csv_encoding = right_encoding if right_encoding is not None else "utf-8-sig"
     left_format = _resolve_input_format(args.left, args.left_format)
     right_format = _resolve_input_format(args.right, args.right_format)
 
@@ -498,8 +521,9 @@ def _handle_run(args: argparse.Namespace) -> int:
             side=Side.LEFT,
             config=config,
             default_currency=currency,
-            encoding=args.encoding,
+            encoding=left_encoding,
             strict=strict_mode,
+            use_fitid_as_strong_key=use_fitid_as_strong_key,
             base_dir=args.base_dir,
         )
     else:
@@ -512,8 +536,11 @@ def _handle_run(args: argparse.Namespace) -> int:
             default_currency=currency,
             decimal_convention=left_dec,
             date_mode=left_date_fmt,
+            allow_naive_timestamps=args.allow_naive_timestamps,
+            timezone_name=args.timezone,
             delimiter=left_delim,
-            encoding=csv_encoding,
+            encoding=left_csv_encoding,
+            skip_rows=left_skip_rows,
             strict=strict_mode,
             base_dir=args.base_dir,
         )
@@ -524,8 +551,9 @@ def _handle_run(args: argparse.Namespace) -> int:
             side=Side.RIGHT,
             config=config,
             default_currency=currency,
-            encoding=args.encoding,
+            encoding=right_encoding,
             strict=strict_mode,
+            use_fitid_as_strong_key=use_fitid_as_strong_key,
             base_dir=args.base_dir,
         )
     else:
@@ -538,8 +566,11 @@ def _handle_run(args: argparse.Namespace) -> int:
             default_currency=currency,
             decimal_convention=right_dec,
             date_mode=right_date_fmt,
+            allow_naive_timestamps=args.allow_naive_timestamps,
+            timezone_name=args.timezone,
             delimiter=right_delim,
-            encoding=csv_encoding,
+            encoding=right_csv_encoding,
+            skip_rows=right_skip_rows,
             strict=strict_mode,
             base_dir=args.base_dir,
         )
@@ -824,6 +855,18 @@ _CLI_EXAMPLES = (
 def _format_lastro_error(err: LastroError) -> str:
     """Format a safe user-facing CLI error line without leaking raw inputs or PII."""
     base = f"[{err.code}] {err.message}"
+    if err.code == "AMBIGUOUS_DATE_FORMAT":
+        raw_side = err.safe_context.get("side")
+        side_prefix = ""
+        if isinstance(raw_side, str):
+            side_lower = raw_side.lower()
+            if side_lower in {"left", "right"}:
+                side_prefix = f"lado={side_lower}; "
+        return (
+            f"{base} ({side_prefix}"
+            "use --date-format br|us ou --left-date-format/--right-date-format)"
+        )
+
     if err.code != "MISSING_REQUIRED_COLUMNS":
         return base
 
@@ -910,6 +953,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Formato do lado direito: auto (.ofx/.qfx -> OFX, demais -> CSV), csv ou ofx.",
     )
+    input_group.add_argument(
+        "--no-ofx-fitid-key",
+        action="store_true",
+        default=False,
+        help="Não promove <FITID> de arquivos OFX para chave forte.",
+    )
 
     columns_group = run_parser.add_argument_group("Colunas CSV")
     columns_group.add_argument("--date-col", default="date", help="Coluna de data (padrão: date).")
@@ -990,6 +1039,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Encoding de leitura (padrão: utf-8-sig para CSV; autodetectado para OFX).",
     )
     csv_format_group.add_argument(
+        "--skip-rows",
+        type=int,
+        default=0,
+        help="Linhas iniciais a ignorar antes do cabeçalho CSV (padrão: 0).",
+    )
+    csv_format_group.add_argument(
+        "--allow-naive-timestamps",
+        action="store_true",
+        default=False,
+        help="Aceita timestamps ISO sem fuso explícito em CSVs (desligado por padrão).",
+    )
+    csv_format_group.add_argument(
         "--permissive",
         action="store_true",
         default=False,
@@ -1012,6 +1073,20 @@ def build_parser() -> argparse.ArgumentParser:
             f"--{side_prefix}-delimiter",
             default=None,
             help=f"Override do delimitador CSV do lado {side_label}.",
+        )
+        csv_format_group.add_argument(
+            f"--{side_prefix}-encoding",
+            default=None,
+            help=f"Override do encoding de leitura do lado {side_label}.",
+        )
+        csv_format_group.add_argument(
+            f"--{side_prefix}-skip-rows",
+            type=int,
+            default=None,
+            help=(
+                "Override de linhas iniciais ignoradas antes do cabeçalho CSV "
+                f"do lado {side_label}."
+            ),
         )
 
     policy_group = run_parser.add_argument_group("Janela e taxas")
@@ -1041,6 +1116,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("calendar", "business"),
         default="calendar",
         help="Contagem de janela de datas (padrão: calendar).",
+    )
+    policy_group.add_argument(
+        "--timezone",
+        default="UTC",
+        help="Fuso horário IANA para timestamps com offset (padrão: UTC).",
     )
     policy_group.add_argument(
         "--max-residual-minor",
