@@ -100,29 +100,29 @@ class TestCliRun:
         html_text = html_out.read_text(encoding="utf-8")
         assert "default-src 'none'" in html_text
         assert "BRL 1.234,56" in html_text
-        assert "PIX RECEBIDO LOJA A" in html_text
-        assert "TARIFA EXTRATO" in html_text
         assert "2026-01-15" in html_text
         assert "2026-01-20" in html_text
         assert "BRL 50,00" in html_text
+        assert "privacidade: ativa (texto livre oculto)" in html_text
+        # Default redact_pii=True suppresses free-text descriptions and counterparties everywhere
+        assert "PIX RECEBIDO LOJA A" not in html_text
+        assert "TARIFA EXTRATO" not in html_text
 
-        # Embedded report JSON must carry enriched per-record data
+        # Embedded report JSON must carry enriched dates/amounts with free text hidden by default
         data_marker = '<script id="lastro-report-data" type="application/json">'
         start_idx = html_text.index(data_marker) + len(data_marker)
         end_idx = html_text.index("</script>", start_idx)
         html_payload = json.loads(html_text[start_idx:end_idx])
+        assert html_payload["privacy_mode"] is True
         assert len(html_payload["records"]) == 3
         rec_values = list(html_payload["records"].values())
+        assert all(r["description"] == "" and r["counterparty"] is None for r in rec_values)
         assert any(
-            r["booking_date"] == "2026-01-15"
-            and r["amount_formatted"] == "BRL 1.234,56"
-            and r["description"] == "PIX RECEBIDO LOJA A"
+            r["booking_date"] == "2026-01-15" and r["amount_formatted"] == "BRL 1.234,56"
             for r in rec_values
         )
         assert any(
-            r["booking_date"] == "2026-01-20"
-            and r["amount_formatted"] == "BRL 50,00"
-            and r["description"] == "TARIFA EXTRATO"
+            r["booking_date"] == "2026-01-20" and r["amount_formatted"] == "BRL 50,00"
             for r in rec_values
         )
 
@@ -132,11 +132,15 @@ class TestCliRun:
         assert code_no_overwrite == EXIT_INPUT_OR_SECURITY_ERROR
         assert "[OVERWRITE_NOT_ALLOWED]" in captured_no_ow.err
 
-        # With --overwrite it succeeds
-        code_overwrite = main([*base_args, "--overwrite"])
+        # With --overwrite and --no-redact-html it succeeds and exposes descriptions locally
+        code_overwrite = main([*base_args, "--overwrite", "--no-redact-html"])
         captured_ow = capsys.readouterr()
         assert code_overwrite == EXIT_OK
         assert captured_ow.err == ""
+        html_visible = html_out.read_text(encoding="utf-8")
+        assert "PIX RECEBIDO LOJA A" in html_visible
+        assert "TARIFA EXTRATO" in html_visible
+        assert "privacidade: ativa (texto livre oculto)" not in html_visible
 
     def test_run_with_fee_rule_reconciles_d_plus_2_mdr_pair(
         self,
@@ -985,6 +989,479 @@ class TestCliBench:
         assert code_parent == EXIT_INPUT_OR_SECURITY_ERROR
         assert "[OUTPUT_PARENT_NOT_DIRECTORY]" in cap_parent.err
         assert not new_json.exists()
+
+
+class TestCliOfxAndBudgets:
+    def test_e2e_ofx_statement_vs_csv_erp_with_fee_batch_ambiguity_and_zero_pii(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        cpf = "123.456.789-01"
+        email = "financeiro@loja.example"
+
+        # Left side (ERP CSV):
+        # 1) D+2 sale R$ 1.000,00 -> settles in OFX as R$ 972,10 (MDR 279 bps)
+        # 2) N:1 batch: R$ 112,50 + R$ 237,50 -> settles in OFX as single deposit R$ 350,00
+        # 3) Ambiguous duplicate: two R$ 75,00 sales vs single R$ 75,00 deposit in OFX
+        erp_csv = _write_text(
+            tmp_path / "erp.csv",
+            "date,amount,description\n"
+            f"2026-01-10,1000.00,VENDA CARTAO CPF {cpf}\n"
+            "2026-01-20,112.50,PARCELA A\n"
+            "2026-01-20,237.50,PARCELA B\n"
+            "2026-02-01,75.00,VENDA DUPLICADA\n"
+            "2026-02-01,75.00,VENDA DUPLICADA\n",
+        )
+
+        # Right side (OFX 1.x SGML bank statement in Windows-1252)
+        ofx_text = (
+            "OFXHEADER:100\r\n"
+            "DATA:OFXSGML\r\n"
+            "VERSION:102\r\n"
+            "SECURITY:NONE\r\n"
+            "ENCODING:USASCII\r\n"
+            "CHARSET:1252\r\n"
+            "COMPRESSION:NONE\r\n"
+            "OLDFILEUID:NONE\r\n"
+            "NEWFILEUID:NONE\r\n\r\n"
+            "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL<BANKTRANLIST>\r\n"
+            "<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20260112<TRNAMT>972.10"
+            f"<FITID>OFX-1<NAME>LIQUIDAÇÃO<MEMO>CONTATO {email}</STMTTRN>\r\n"
+            "<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20260120<TRNAMT>350.00"
+            "<FITID>OFX-2<NAME>DEPÓSITO LOTE<MEMO>LOTE DIÁRIO</STMTTRN>\r\n"
+            "<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20260201<TRNAMT>75.00"
+            "<FITID>OFX-3<NAME>PIX RECEBIDO<MEMO>CLIENTE</STMTTRN>\r\n"
+            "</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>\r\n"
+        )
+        ofx_path = tmp_path / "extrato.ofx"
+        ofx_path.write_bytes(ofx_text.encode("cp1252"))
+
+        json_out = tmp_path / "ofx_vs_csv.json"
+        html_out = tmp_path / "ofx_vs_csv.html"
+
+        code = main(
+            [
+                "run",
+                "--left",
+                str(erp_csv),
+                "--right",
+                str(ofx_path),
+                "--fee-rule",
+                "mdr:279",
+                "--json-out",
+                str(json_out),
+                "--html-out",
+                str(html_out),
+            ]
+        )
+        cap = capsys.readouterr()
+        assert code == EXIT_OK
+        assert cap.err == ""
+
+        json_raw = json_out.read_text(encoding="utf-8")
+        html_raw = html_out.read_text(encoding="utf-8")
+        payload = json.loads(json_raw)
+
+        assert payload["metrics"]["confirmed_groups"] == 2
+        assert payload["metrics"]["ambiguous_cases"] == 1
+        assert payload["metrics"]["left_unmatched"] == 0
+        assert payload["metrics"]["right_unmatched"] == 0
+
+        # Confirm fee match and 2:1 batch match are both present
+        cardinalities = {c["cardinality"] for c in payload["confirmed"]}
+        assert cardinalities == {"ONE_TO_ONE", "MANY_TO_ONE"}
+        fee_matches = [c for c in payload["confirmed"] if c["explanation"]["fee_minor"] == 2_790]
+        assert len(fee_matches) == 1
+
+        # Zero PII leaked across all outputs
+        for surface in (cap.out, cap.err, json_raw, html_raw):
+            assert cpf not in surface
+            assert email not in surface
+
+        # Both sides (5 CSV + 3 OFX = 8 records) must be enriched in HTML with trusted IDs
+        data_marker = '<script id="lastro-report-data" type="application/json">'
+        start_idx = html_raw.index(data_marker) + len(data_marker)
+        end_idx = html_raw.index("</script>", start_idx)
+        html_payload = json.loads(html_raw[start_idx:end_idx])
+        assert len(html_payload["records"]) == 8
+        sides_present = {entry["side"] for entry in html_payload["records"].values()}
+        assert sides_present == {"LEFT", "RIGHT"}
+        assert all("[NUMBER]" not in rid for rid in html_payload["records"])
+
+    def test_search_budget_flags_valid_and_invalid(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        left_csv = _write_text(tmp_path / "l.csv", "date,amount\n2026-01-10,100.00\n")
+        right_csv = _write_text(tmp_path / "r.csv", "date,amount\n2026-01-10,100.00\n")
+        json_ok = tmp_path / "ok.json"
+
+        # Valid budget flags succeed
+        code_ok = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--max-search-nodes",
+                "25000",
+                "--component-timeout-ms",
+                "1500",
+                "--json-out",
+                str(json_ok),
+            ]
+        )
+        cap_ok = capsys.readouterr()
+        assert code_ok == EXIT_OK
+        assert cap_ok.err == ""
+        assert json.loads(json_ok.read_text(encoding="utf-8"))["metrics"]["confirmed_groups"] == 1
+
+        # Invalid budget flags (<= 0 or non-int) return EXIT_CONFIG_ERROR (2) without traceback
+        bad_cases = [
+            ["--max-search-nodes", "0"],
+            ["--max-search-nodes", "-5"],
+            ["--max-search-nodes", "abc"],
+            ["--component-timeout-ms", "0"],
+            ["--component-timeout-ms", "-10"],
+            ["--component-timeout-ms", "xyz"],
+        ]
+        for extra in bad_cases:
+            code_bad = main(
+                ["run", "--left", str(left_csv), "--right", str(right_csv), *extra]
+            )
+            cap_bad = capsys.readouterr()
+            assert code_bad == EXIT_CONFIG_ERROR
+            assert "Traceback" not in cap_bad.err
+
+    def test_xxe_ofx_file_returns_exit_3_with_safe_code_no_traceback(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        xxe_ofx = tmp_path / "evil.qfx"
+        xxe_ofx.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>'
+            "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL</CURDEF>"
+            "<BANKTRANLIST><STMTTRN><DTPOSTED>20260315</DTPOSTED><TRNAMT>10.00</TRNAMT>"
+            "<MEMO>&xxe;</MEMO></STMTTRN></BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+            encoding="utf-8",
+        )
+        right_csv = _write_text(tmp_path / "r.csv", "date,amount\n2026-03-15,10.00\n")
+
+        code = main(["run", "--left", str(xxe_ofx), "--right", str(right_csv)])
+        cap = capsys.readouterr()
+        assert code == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[OFX_UNSAFE_XML]" in cap.err
+        assert "Traceback" not in cap.err
+        assert "/etc/passwd" not in cap.err
+
+    def test_ofx_plus_csv_html_privacy_by_default_and_no_redact_opt_out_with_xss(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        person_name = "Maria Aparecida da Silva"
+        cpf = "123.456.789-01"
+        email = "maria.aparecida@cliente.example"
+        xss_img = "<img src=x onerror=alert(1)>"
+        xss_script = "</script><script>alert(1)</script>"
+        xss_script_ofx = "&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;"
+
+        erp_csv = _write_text(
+            tmp_path / "erp_privacy.csv",
+            "date,amount,description,counterparty\n"
+            f"2026-01-10,1000.00,PIX ENVIADO {person_name.upper()} {cpf},{person_name}\n"
+            f"2026-01-01,250.00,TRANSFERENCIA {person_name} {xss_img},{person_name}\n",
+        )
+        ofx_text = (
+            "OFXHEADER:100\r\n"
+            "DATA:OFXSGML\r\n"
+            "VERSION:102\r\n"
+            "SECURITY:NONE\r\n"
+            "ENCODING:UTF-8\r\n"
+            "CHARSET:UTF-8\r\n"
+            "COMPRESSION:NONE\r\n"
+            "OLDFILEUID:NONE\r\n"
+            "NEWFILEUID:NONE\r\n\r\n"
+            "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL"
+            "<BANKACCTFROM><BANKID>0341<ACCTID>887766-5</BANKACCTFROM>"
+            "<BANKTRANLIST>\r\n"
+            "<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20260112<TRNAMT>972.10"
+            f"<FITID>OFX-PRIV-1<NAME>{person_name}"
+            f"<MEMO>PIX ENVIADO {person_name.upper()} {email} {cpf}</STMTTRN>\r\n"
+            "<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20260125<TRNAMT>250.00"
+            f"<FITID>OFX-PRIV-2<NAME>{person_name}"
+            f"<MEMO>DOC {xss_script_ofx}</STMTTRN>\r\n"
+            "</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>\r\n"
+        )
+        ofx_path = tmp_path / "extrato_privacy.ofx"
+        ofx_path.write_text(ofx_text, encoding="utf-8")
+
+        html_default = tmp_path / "privacy_default.html"
+        html_opt_out = tmp_path / "privacy_visible.html"
+
+        # 1. Default mode (redact_pii=True): hides names, counterparties, free text, CPF, email
+        code_def = main(
+            [
+                "run",
+                "--left",
+                str(erp_csv),
+                "--right",
+                str(ofx_path),
+                "--left-counterparty-col",
+                "counterparty",
+                "--fee-rule",
+                "mdr:279",
+                "--html-out",
+                str(html_default),
+            ]
+        )
+        cap_def = capsys.readouterr()
+        assert code_def == EXIT_OK
+        assert cap_def.err == ""
+
+        html_def_raw = html_default.read_text(encoding="utf-8")
+        assert "privacidade: ativa (texto livre oculto)" in html_def_raw
+        # Financial/technical fields remain intact
+        assert "BRL 1.000,00" in html_def_raw
+        assert "BRL 972,10" in html_def_raw
+        assert "BRL 1.000,00 - BRL 972,10 = taxa BRL 27,90 + residual BRL 0,00" in html_def_raw
+        assert "2026-01-10" in html_def_raw
+        assert "2026-01-12" in html_def_raw
+        assert "OUTSIDE_DATE_WINDOW" in html_def_raw
+
+        # Zero personal name, counterparty, description, CPF, email, or raw account anywhere
+        lower_def = html_def_raw.lower()
+        for forbidden in (
+            "maria",
+            "aparecida",
+            "silva",
+            "pix enviado",
+            "transferencia",
+            cpf.lower(),
+            email.lower(),
+            "887766-5",
+            xss_img.lower(),
+            xss_script.lower(),
+        ):
+            assert forbidden not in lower_def
+
+        marker = '<script id="lastro-report-data" type="application/json">'
+        s_idx = html_def_raw.index(marker) + len(marker)
+        e_idx = html_def_raw.index("</script>", s_idx)
+        payload_def = json.loads(html_def_raw[s_idx:e_idx])
+        assert payload_def["privacy_mode"] is True
+        assert payload_def["metrics"]["confirmed_groups"] == 1
+        assert len(payload_def["records"]) == 4
+        for rec in payload_def["records"].values():
+            assert rec["description"] == ""
+            assert rec["counterparty"] is None
+
+        # 2. Explicit --no-redact-html exposes description/counterparty while neutralizing XSS
+        code_vis = main(
+            [
+                "run",
+                "--left",
+                str(erp_csv),
+                "--right",
+                str(ofx_path),
+                "--left-counterparty-col",
+                "counterparty",
+                "--fee-rule",
+                "mdr:279",
+                "--no-redact-html",
+                "--html-out",
+                str(html_opt_out),
+            ]
+        )
+        cap_vis = capsys.readouterr()
+        assert code_vis == EXIT_OK
+        assert cap_vis.err == ""
+
+        html_vis_raw = html_opt_out.read_text(encoding="utf-8")
+        assert "privacidade: ativa (texto livre oculto)" not in html_vis_raw
+        assert "MARIA APARECIDA DA SILVA" in html_vis_raw
+        assert xss_img not in html_vis_raw
+        assert xss_script not in html_vis_raw
+        sv_idx = html_vis_raw.index(marker) + len(marker)
+        ev_idx = html_vis_raw.index("</script>", sv_idx)
+        payload_vis = json.loads(html_vis_raw[sv_idx:ev_idx])
+        assert payload_vis["privacy_mode"] is False
+        assert any(
+            "MARIA APARECIDA DA SILVA" in (r["description"] or "")
+            and r["counterparty"] == "MARIA APARECIDA DA SILVA"
+            for r in payload_vis["records"].values()
+        )
+
+    @pytest.mark.parametrize("fmt", ["sgml", "xml"])
+    @pytest.mark.parametrize("blank_acct", [False, True])
+    def test_ofx_without_acctid_preserves_tie_in_cli(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        fmt: str,
+        blank_acct: bool,
+    ) -> None:
+        def _doc(txns: list[tuple[str, str]]) -> str:
+            if fmt == "xml":
+                acct = (
+                    "<BANKACCTFROM><ACCTID>   </ACCTID></BANKACCTFROM>"
+                    if blank_acct
+                    else ""
+                )
+                body = "".join(
+                    f"<STMTTRN><DTPOSTED>20260315</DTPOSTED>"
+                    f"<TRNAMT>{amt}</TRNAMT><FITID>{fid}</FITID></STMTTRN>"
+                    for amt, fid in txns
+                )
+                return (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    f"<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL</CURDEF>{acct}"
+                    f"<BANKTRANLIST>{body}</BANKTRANLIST>"
+                    "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"
+                )
+            acct_s = (
+                "<BANKACCTFROM><ACCTID>   </ACCTID></BANKACCTFROM>"
+                if blank_acct
+                else ""
+            )
+            body_s = "".join(
+                f"<STMTTRN><DTPOSTED>20260315\r\n<TRNAMT>{amt}\r\n<FITID>{fid}\r\n</STMTTRN>"
+                for amt, fid in txns
+            )
+            return (
+                "OFXHEADER:100\r\nDATA:OFXSGML\r\nVERSION:102\r\nSECURITY:NONE\r\n"
+                "ENCODING:UTF-8\r\nCHARSET:UTF-8\r\nCOMPRESSION:NONE\r\n"
+                "OLDFILEUID:NONE\r\nNEWFILEUID:NONE\r\n\r\n"
+                f"<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL\r\n{acct_s}"
+                f"<BANKTRANLIST>{body_s}</BANKTRANLIST>"
+                "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"
+            )
+
+        left_ofx = _write_text(
+            tmp_path / f"l_tie_{fmt}_{blank_acct}.ofx",
+            _doc([("100.00", "A"), ("100.00", "B")]),
+        )
+        right_ofx = _write_text(
+            tmp_path / f"r_tie_{fmt}_{blank_acct}.ofx",
+            _doc([("100.00", "A")]),
+        )
+        json_out = tmp_path / f"tie_{fmt}_{blank_acct}.json"
+
+        code = main(
+            [
+                "run",
+                "--left",
+                str(left_ofx),
+                "--right",
+                str(right_ofx),
+                "--json-out",
+                str(json_out),
+            ]
+        )
+        cap = capsys.readouterr()
+        assert code == EXIT_OK
+        assert cap.err == ""
+        payload = json.loads(json_out.read_text(encoding="utf-8"))
+        assert payload["metrics"]["confirmed_groups"] == 0
+        assert payload["metrics"]["ambiguous_cases"] == 1
+        assert payload["ambiguous"][0]["kind"] == "TIE_WITHIN_EPSILON"
+
+    def test_ofx_xml_nested_curdef_and_nested_trnamt_rejected_in_cli(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        right_csv = _write_text(tmp_path / "r_ok.csv", "date,amount\n2026-03-15,10.00\n")
+
+        # 1. Nested <CURDEF><CODE>USD</CODE></CURDEF> must fail in strict AND permissive
+        nested_curdef = _write_text(
+            tmp_path / "nested_curdef.ofx",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>"
+            "<CURDEF><CODE>USD</CODE></CURDEF>"
+            "<BANKTRANLIST><STMTTRN>"
+            "<DTPOSTED>20260315</DTPOSTED><TRNAMT>10.00</TRNAMT>"
+            "</STMTTRN></BANKTRANLIST>"
+            "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+        )
+        for extra in ([], ["--permissive"]):
+            code = main(
+                [
+                    "run",
+                    "--left",
+                    str(nested_curdef),
+                    "--right",
+                    str(right_csv),
+                    "--currency",
+                    "BRL",
+                    *extra,
+                ]
+            )
+            cap = capsys.readouterr()
+            assert code == EXIT_INPUT_OR_SECURITY_ERROR
+            assert "[OFX_MALFORMED_STRUCTURE]" in cap.err
+            assert "Traceback" not in cap.err
+
+        # 2. Nested duplicate <TRNAMT><VALUE>20.00</VALUE></TRNAMT> fails strict & quarantines perm
+        nested_trnamt = _write_text(
+            tmp_path / "nested_trnamt.ofx",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL</CURDEF>"
+            "<BANKTRANLIST><STMTTRN><DTPOSTED>20260315</DTPOSTED>"
+            "<TRNAMT>10.00</TRNAMT><TRNAMT><VALUE>20.00</VALUE></TRNAMT>"
+            "</STMTTRN></BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+        )
+        code_strict = main(["run", "--left", str(nested_trnamt), "--right", str(right_csv)])
+        cap_strict = capsys.readouterr()
+        assert code_strict == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[OFX_MALFORMED_STRUCTURE]" in cap_strict.err
+
+        json_perm = tmp_path / "nested_trnamt_perm.json"
+        code_perm = main(
+            [
+                "run",
+                "--left",
+                str(nested_trnamt),
+                "--right",
+                str(right_csv),
+                "--permissive",
+                "--json-out",
+                str(json_perm),
+            ]
+        )
+        cap_perm = capsys.readouterr()
+        assert code_perm == EXIT_OK
+        assert cap_perm.err == ""
+        payload = json.loads(json_perm.read_text(encoding="utf-8"))
+        assert payload["partial_result"] is True
+        assert payload["metrics"]["confirmed_groups"] == 0
+        assert payload["metrics"]["quarantined_total"] == 1
+        assert payload["quarantined"][0]["error_code"] == "OFX_MALFORMED_STRUCTURE"
+        assert payload["quarantined"][0]["field_name"] == "TRNAMT"
+
+    def test_bench_scale_cli_smoke(self, capsys: pytest.CaptureFixture[str]) -> None:
+        code = main(
+            [
+                "bench",
+                "--scale",
+                "--scale-profile",
+                "sparse",
+                "--pair-count",
+                "20",
+                "--seed",
+                "0",
+            ]
+        )
+        cap = capsys.readouterr()
+        assert code == EXIT_OK
+        assert cap.err == ""
+        assert "sparse" in cap.out
+        assert "20" in cap.out
 
 
 def test_cli_and_html_exporter_use_only_python_stdlib() -> None:

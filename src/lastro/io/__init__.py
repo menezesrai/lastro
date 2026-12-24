@@ -22,6 +22,7 @@ from lastro.io.normalizer import (
     parse_money,
     resolve_timezone,
 )
+from lastro.io.ofx_loader import OfxLoadOptions, OfxRecordLoader
 
 __all__ = [
     "CsvColumnMapping",
@@ -33,6 +34,8 @@ __all__ = [
     "HtmlExportOptions",
     "HtmlResultExporter",
     "JsonResultExporter",
+    "OfxLoadOptions",
+    "OfxRecordLoader",
     "build_canonical_content_key",
     "build_raw_fingerprint",
     "build_record_id",

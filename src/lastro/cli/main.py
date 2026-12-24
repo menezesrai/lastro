@@ -15,6 +15,13 @@ from typing import NoReturn
 from lastro import __version__
 from lastro.bench.evaluation import Evaluation, Ratio, Scores, evaluate
 from lastro.bench.generator import generate_dataset
+from lastro.bench.scale import (
+    ScaleBenchmarkReport,
+    format_scale_table,
+    generate_dense_window_dataset,
+    generate_sparse_scale_dataset,
+    run_scale_benchmark,
+)
 from lastro.domain.config import (
     CalendarMode,
     DateWindowPolicy,
@@ -40,6 +47,7 @@ from lastro.io.csv_loader import CsvColumnMapping, CsvLoadOptions, CsvRecordLoad
 from lastro.io.html_exporter import HtmlExportOptions, HtmlResultExporter
 from lastro.io.json_exporter import JsonResultExporter
 from lastro.io.normalizer import DateFormatMode, DecimalConvention
+from lastro.io.ofx_loader import OfxLoadOptions, OfxRecordLoader
 from lastro.ports.ingestion import LoadOutput
 from lastro.security.paths import resolve_safe_path
 
@@ -185,6 +193,34 @@ def _optional_col(override: str | None, shared: str | None) -> str | None:
     return chosen
 
 
+def _resolve_input_format(path: Path, requested: str) -> str:
+    if requested in {"csv", "ofx"}:
+        return requested
+    if path.suffix.lower() in {".ofx", ".qfx"}:
+        return "ofx"
+    return "csv"
+
+
+def _load_side_ofx(
+    *,
+    path: Path,
+    side: Side,
+    config: ReconciliationConfig,
+    default_currency: CurrencyCode,
+    encoding: str | None,
+    strict: bool,
+    base_dir: Path | None,
+) -> LoadOutput:
+    options = OfxLoadOptions(
+        default_currency=default_currency,
+        timezone_name=config.window.timezone_name,
+        encoding=encoding,
+        strict=strict,
+        base_dir=base_dir,
+    )
+    return OfxRecordLoader(options).load(path, side=side, config=config)
+
+
 def _load_side_csv(
     *,
     path: Path,
@@ -292,7 +328,7 @@ def _validate_output_paths(
         for in_path in resolved_inputs:
             if _paths_collide(out_path, in_path):
                 raise InputSecurityError(
-                    "Output path collides with an input CSV file",
+                    "Output path collides with an input file",
                     code="OUTPUT_PATH_COLLISION",
                     safe_context={"collision": "input_output", "target": output_label},
                 )
@@ -384,6 +420,8 @@ def _handle_run(args: argparse.Namespace) -> int:
         budgets=ResourceBudgets(
             max_group_size=args.max_group_size,
             max_component_size=args.max_component_size,
+            max_search_nodes=args.max_search_nodes,
+            component_timeout_ms=args.component_timeout_ms,
         ),
         rounding_mode=_ROUNDING_MAP[args.rounding],
         fee_calculation_order=_FEE_ORDER_MAP[args.fee_order],
@@ -450,34 +488,61 @@ def _handle_run(args: argparse.Namespace) -> int:
     )
 
     strict_mode = not args.permissive
-    left_load = _load_side_csv(
-        path=args.left,
-        side=Side.LEFT,
-        config=config,
-        columns=left_columns,
-        desc_is_implicit=not left_desc_explicit,
-        default_currency=currency,
-        decimal_convention=left_dec,
-        date_mode=left_date_fmt,
-        delimiter=left_delim,
-        encoding=args.encoding,
-        strict=strict_mode,
-        base_dir=args.base_dir,
-    )
-    right_load = _load_side_csv(
-        path=args.right,
-        side=Side.RIGHT,
-        config=config,
-        columns=right_columns,
-        desc_is_implicit=not right_desc_explicit,
-        default_currency=currency,
-        decimal_convention=right_dec,
-        date_mode=right_date_fmt,
-        delimiter=right_delim,
-        encoding=args.encoding,
-        strict=strict_mode,
-        base_dir=args.base_dir,
-    )
+    csv_encoding = args.encoding if args.encoding is not None else "utf-8-sig"
+    left_format = _resolve_input_format(args.left, args.left_format)
+    right_format = _resolve_input_format(args.right, args.right_format)
+
+    if left_format == "ofx":
+        left_load = _load_side_ofx(
+            path=args.left,
+            side=Side.LEFT,
+            config=config,
+            default_currency=currency,
+            encoding=args.encoding,
+            strict=strict_mode,
+            base_dir=args.base_dir,
+        )
+    else:
+        left_load = _load_side_csv(
+            path=args.left,
+            side=Side.LEFT,
+            config=config,
+            columns=left_columns,
+            desc_is_implicit=not left_desc_explicit,
+            default_currency=currency,
+            decimal_convention=left_dec,
+            date_mode=left_date_fmt,
+            delimiter=left_delim,
+            encoding=csv_encoding,
+            strict=strict_mode,
+            base_dir=args.base_dir,
+        )
+
+    if right_format == "ofx":
+        right_load = _load_side_ofx(
+            path=args.right,
+            side=Side.RIGHT,
+            config=config,
+            default_currency=currency,
+            encoding=args.encoding,
+            strict=strict_mode,
+            base_dir=args.base_dir,
+        )
+    else:
+        right_load = _load_side_csv(
+            path=args.right,
+            side=Side.RIGHT,
+            config=config,
+            columns=right_columns,
+            desc_is_implicit=not right_desc_explicit,
+            default_currency=currency,
+            decimal_convention=right_dec,
+            date_mode=right_date_fmt,
+            delimiter=right_delim,
+            encoding=csv_encoding,
+            strict=strict_mode,
+            base_dir=args.base_dir,
+        )
 
     pipeline = _select_pipeline(args.engine)
     quarantined = (*left_load.quarantined, *right_load.quarantined)
@@ -491,9 +556,9 @@ def _handle_run(args: argparse.Namespace) -> int:
     )
 
     trusted_ids_list: list[str] = []
-    if left_columns.record_id is None:
+    if left_format == "ofx" or left_columns.record_id is None:
         trusted_ids_list.extend(rec.record_id for rec in left_load.records)
-    if right_columns.record_id is None:
+    if right_format == "ofx" or right_columns.record_id is None:
         trusted_ids_list.extend(rec.record_id for rec in right_load.records)
     trusted_record_ids = frozenset(trusted_ids_list)
     all_records = (*left_load.records, *right_load.records)
@@ -568,7 +633,78 @@ def _format_bench_rows(
     return rows
 
 
+def _handle_scale_bench(args: argparse.Namespace) -> int:
+    seeds: tuple[int, ...] = tuple(args.seed) if args.seed else (0,)
+    include_fees = not args.no_fee and args.fee_bps > 0
+    fee_bps = 0 if args.no_fee else args.fee_bps
+    if fee_bps < 0:
+        raise ConfigurationError(
+            "fee_bps must be >= 0",
+            code="INVALID_FEE_RULE",
+            safe_context={"field": "fee_bps"},
+        )
+
+    engine_name = "exact" if args.engine == "exact" else "global"
+    custom_counts: tuple[int, ...] | None = tuple(args.pair_count) if args.pair_count else None
+    if custom_counts is not None:
+        for count in custom_counts:
+            if count < 1:
+                raise ConfigurationError(
+                    "--pair-count must be >= 1",
+                    code="INVALID_SCALE_PAIR_COUNT",
+                    safe_context={"field": "pair_count"},
+                )
+
+    reports: list[ScaleBenchmarkReport] = []
+    for seed in seeds:
+        if args.scale_profile in {"sparse", "both"}:
+            sparse_counts = custom_counts if custom_counts is not None else (100, 1_000)
+            for pair_count in sparse_counts:
+                dataset = generate_sparse_scale_dataset(
+                    pair_count,
+                    seed=seed,
+                    include_fees=include_fees,
+                    include_batches=True,
+                )
+                reports.append(
+                    run_scale_benchmark(
+                        dataset,
+                        profile="sparse",
+                        pair_count=pair_count,
+                        include_fees=include_fees,
+                        include_batches=True,
+                        engine=engine_name,
+                        fee_bps=fee_bps,
+                    )
+                )
+        if args.scale_profile in {"dense", "both"}:
+            dense_counts = custom_counts if custom_counts is not None else (10, 20)
+            for pair_count in dense_counts:
+                dataset = generate_dense_window_dataset(
+                    pair_count,
+                    seed=seed,
+                    include_fee=include_fees,
+                )
+                reports.append(
+                    run_scale_benchmark(
+                        dataset,
+                        profile="dense",
+                        pair_count=pair_count,
+                        include_fees=include_fees,
+                        include_batches=False,
+                        engine=engine_name,
+                        fee_bps=fee_bps,
+                    )
+                )
+
+    sys.stdout.write(format_scale_table(reports) + "\n")
+    return EXIT_OK
+
+
 def _handle_bench(args: argparse.Namespace) -> int:
+    if args.scale:
+        return _handle_scale_bench(args)
+
     seeds: tuple[int, ...] = tuple(args.seed) if args.seed else (0,)
     if args.no_fee or args.fee_bps == 0:
         fee_rules: tuple[FeeRule, ...] = ()
@@ -671,10 +807,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     run_parser = subparsers.add_parser(
         "run",
-        help="Executa a conciliação entre dois arquivos CSV e exporta JSON/HTML.",
+        help="Executa a conciliação entre dois arquivos CSV/OFX e exporta JSON/HTML.",
     )
-    run_parser.add_argument("--left", type=Path, required=True, help="CSV do lado esquerdo.")
-    run_parser.add_argument("--right", type=Path, required=True, help="CSV do lado direito.")
+    run_parser.add_argument("--left", type=Path, required=True, help="Arquivo do lado esquerdo.")
+    run_parser.add_argument("--right", type=Path, required=True, help="Arquivo do lado direito.")
+    run_parser.add_argument(
+        "--left-format",
+        choices=("auto", "csv", "ofx"),
+        default="auto",
+        help="Formato do lado esquerdo: auto (.ofx/.qfx -> OFX, demais -> CSV), csv ou ofx.",
+    )
+    run_parser.add_argument(
+        "--right-format",
+        choices=("auto", "csv", "ofx"),
+        default="auto",
+        help="Formato do lado direito: auto (.ofx/.qfx -> OFX, demais -> CSV), csv ou ofx.",
+    )
 
     # Shared column mappings
     run_parser.add_argument("--date-col", default="date", help="Coluna de data (padrão: date).")
@@ -768,7 +916,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument("--delimiter", default=None, help="Delimitador CSV opcional.")
     run_parser.add_argument(
-        "--encoding", default="utf-8-sig", help="Encoding de leitura dos CSVs (padrão: utf-8-sig)."
+        "--encoding",
+        default=None,
+        help="Encoding de leitura (padrão: utf-8-sig para CSV; autodetectado para OFX).",
     )
     run_parser.add_argument(
         "--permissive",
@@ -833,6 +983,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=128,
         help="Tamanho máximo de componente (padrão: 128).",
     )
+    run_parser.add_argument(
+        "--max-search-nodes",
+        type=int,
+        default=50_000,
+        help="Orçamento máximo de nós de busca por componente (padrão: 50000).",
+    )
+    run_parser.add_argument(
+        "--component-timeout-ms",
+        type=int,
+        default=2_000,
+        help="Tempo máximo em milissegundos por componente (padrão: 2000).",
+    )
     run_parser.add_argument("--seed", type=int, default=0, help="Seed de auditoria (padrão: 0).")
 
     # Output & security options
@@ -886,6 +1048,25 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Executa o benchmark sem regras de taxa.",
+    )
+    bench_parser.add_argument(
+        "--scale",
+        action="store_true",
+        default=False,
+        help="Executa o benchmark de escala (perfis esparso e/ou denso).",
+    )
+    bench_parser.add_argument(
+        "--scale-profile",
+        choices=("sparse", "dense", "both"),
+        default="both",
+        help="Perfil do benchmark de escala quando --scale está ativo (padrão: both).",
+    )
+    bench_parser.add_argument(
+        "--pair-count",
+        type=int,
+        action="append",
+        default=None,
+        help="Quantidade de grupos/pares repetível para --scale.",
     )
     bench_parser.add_argument(
         "--json-out", type=Path, default=None, help="Salva resultado JSON da última execução."

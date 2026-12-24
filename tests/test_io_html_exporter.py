@@ -449,12 +449,21 @@ class TestHtmlResultExporter:
             HtmlExportOptions(title=f"Conciliação {email} {cpf}")
         )
         redacted_html = default_exporter.render_html(pii_result, records=enrichment_records)
-        for sentinel in (cpf, cnpj, email, account):
+        for sentinel in (cpf, cnpj, email, account, "EMPRESA", "PIX"):
             assert sentinel not in redacted_html
         assert "[CPF]" in redacted_html
         assert "[CNPJ]" in redacted_html
         assert "[EMAIL]" in redacted_html
         assert "[NUMBER]" in redacted_html
+        assert "privacidade: ativa (texto livre oculto)" in redacted_html
+        redacted_payload = _extract_embedded_json(redacted_html)
+        assert redacted_payload["privacy_mode"] is True
+        redacted_records = redacted_payload["records"]
+        assert isinstance(redacted_records, dict)
+        for rec_entry in redacted_records.values():
+            assert isinstance(rec_entry, dict)
+            assert rec_entry["description"] == ""
+            assert rec_entry["counterparty"] is None
 
         # Opt-out redact_pii=False preserves strings
         raw_exporter = HtmlResultExporter(HtmlExportOptions(redact_pii=False))
@@ -462,6 +471,10 @@ class TestHtmlResultExporter:
         assert cpf in raw_html
         assert email in raw_html
         assert account in raw_html
+        assert f"EMPRESA {cnpj}" in raw_html
+        assert "privacidade: ativa (texto livre oculto)" not in raw_html
+        raw_payload = _extract_embedded_json(raw_html)
+        assert raw_payload["privacy_mode"] is False
 
     def test_determinism_atomic_write_overwrite_and_path_traversal(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1059,22 +1072,45 @@ class TestHtmlResultExporter:
         assert confirmed_list[0]["left_ids"] == ["cpf_[NUMBER] #1", "cpf_[NUMBER] #2"]
         assert confirmed_list[0]["right_ids"] == ["right_[NUMBER]"]
 
-        # Static fallback HTML displays readable dates, formatted amounts, and redacted descriptions
+        # Static fallback HTML displays readable dates and formatted amounts,
+        # while hiding free-text descriptions and counterparties by default
         assert "2026-01-10" in html_a
         assert "BRL 60,00" in html_a
         assert "2026-01-11" in html_a
         assert "BRL 40,00" in html_a
-        assert "PAGAMENTO FORNECEDOR B" in html_a
+        assert "privacidade: ativa (texto livre oculto)" in html_a
+        assert rec1["description"] == ""
+        assert rec1["counterparty"] is None
+        assert rec2["description"] == ""
+        assert rec2["counterparty"] is None
 
-        # Zero PII or raw XSS anywhere in the document
-        for secret in (
+        # Zero PII, free-text descriptions, counterparties, or raw XSS anywhere in the document
+        for sentinel in (
             "11111111111",
             "22222222222",
             "99999999999",
             "123.456.789-01",
             "alice@example.com",
             "987654321",
+            "PAGAMENTO FORNECEDOR B",
+            "FORNECEDOR B",
+            "LIQUIDACAO LOTE",
             "<img src=x onerror=alert(1)>",
             "</script><script>",
         ):
-            assert secret not in html_a
+            assert sentinel not in html_a
+
+        # CanonicalRecord objects passed to the exporter remain completely unmodified
+        assert records[1].description_normalized == "PAGAMENTO FORNECEDOR B"
+        assert records[1].counterparty == "FORNECEDOR B"
+
+        # With redact_pii=False, descriptions and counterparties appear while XSS stays escaped
+        unredacted_html = HtmlResultExporter(HtmlExportOptions(redact_pii=False)).render_html(
+            result, records=records
+        )
+        unredacted_embedded = _extract_embedded_json(unredacted_html)
+        assert unredacted_embedded["privacy_mode"] is False
+        assert "PAGAMENTO FORNECEDOR B" in unredacted_html
+        assert "FORNECEDOR B" in unredacted_html
+        assert "<img src=x onerror=alert(1)>" not in unredacted_html
+        assert "</script><script>" not in unredacted_html

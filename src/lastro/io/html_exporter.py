@@ -46,7 +46,18 @@ _CARDINALITY_LABELS: dict[MatchCardinality, str] = {
 
 @dataclass(frozen=True, slots=True)
 class HtmlExportOptions:
-    """Immutable configuration options for `HtmlResultExporter`."""
+    """Immutable configuration options for `HtmlResultExporter`.
+
+    Privacy-by-default (`redact_pii=True`):
+        Free-text descriptions (`description`) and counterparties (`counterparty`) from
+        enrichment `CanonicalRecord`s are completely suppressed (emitted as `""` / `None`)
+        across the static DOM, embedded JSON payload (`<script id="lastro-report-data">`),
+        and client-side search index. Dates, integer minor-unit amounts, formatted amounts,
+        currencies, sides, reasons, rule names, accounting equations, audit metadata, and
+        safe technical identifiers remain intact. Setting `redact_pii=False` (`--no-redact-html`
+        in the CLI) enables local display of `description` and `counterparty`, still strictly
+        escaped against XSS.
+    """
 
     title: str = "Lastro — Relatório de Conciliação"
     overwrite: bool = False
@@ -607,9 +618,9 @@ def _serialize_record_enrichment(
             "amount_formatted": format_minor_currency(rec.money.amount_minor, rec.money.currency),
             "amount_minor": rec.money.amount_minor,
             "booking_date": rec.booking_date.isoformat(),
-            "counterparty": _clean_optional_text(rec.counterparty, redact_pii=redact_pii),
+            "counterparty": None if redact_pii else rec.counterparty,
             "currency": rec.money.currency.code,
-            "description": _clean_text(rec.description_normalized, redact_pii=redact_pii),
+            "description": "" if redact_pii else rec.description_normalized,
             "record_id": clean_id,
             "side": rec.side.value,
             "value_date": rec.value_date.isoformat() if rec.value_date is not None else None,
@@ -857,6 +868,7 @@ def _render_static_fallback_sections(
             f"{rec.side.value}:{did}" in enrichment
             for rec, did in zip(unmatched, unmatched_display_ids, strict=True)
         )
+        show_desc_col = has_unmatched_enrichment and not redact_pii
         rows: list[str] = []
         for rec, did in zip(unmatched, unmatched_display_ids, strict=True):
             rid = _esc(did)
@@ -880,18 +892,21 @@ def _render_static_fallback_sections(
                 info = enrichment.get(f"{rec.side.value}:{did}")
                 bdate = _esc(str(info.get("booking_date"))) if info else "—"
                 amt = _esc(str(info.get("amount_formatted"))) if info else "—"
-                desc_str = str(info.get("description") or "") if info else ""
-                cp_str = str(info.get("counterparty") or "") if info else ""
-                desc_cell = _esc(desc_str) if desc_str else "—"
-                if cp_str:
-                    desc_cell += f'<div class="record-cp">Contraparte: {_esc(cp_str)}</div>'
+                desc_td = ""
+                if show_desc_col:
+                    desc_str = str(info.get("description") or "") if info else ""
+                    cp_str = str(info.get("counterparty") or "") if info else ""
+                    desc_cell = _esc(desc_str) if desc_str else "—"
+                    if cp_str:
+                        desc_cell += f'<div class="record-cp">Contraparte: {_esc(cp_str)}</div>'
+                    desc_td = f"<td>{desc_cell}</td>"
                 rows.append(
                     "<tr>"
                     f'<td class="mono">{rid}</td>'
                     f'<td><span class="badge badge-unmatched">{side}</span></td>'
                     f'<td class="mono nowrap">{bdate}</td>'
                     f'<td class="mono strong nowrap">{amt}</td>'
-                    f"<td>{desc_cell}</td>"
+                    f"{desc_td}"
                     f'<td class="mono">{reason_code}</td>'
                     f'<td class="mono">{nearest}</td>'
                     f"<td>{detail}</td>"
@@ -909,8 +924,8 @@ def _render_static_fallback_sections(
                 )
         extra_headers = (
             "<th>Data</th><th>Valor</th><th>Descrição</th>"
-            if has_unmatched_enrichment
-            else ""
+            if show_desc_col
+            else ("<th>Data</th><th>Valor</th>" if has_unmatched_enrichment else "")
         )
         blocks.append(
             '<section class="report-section">'
@@ -1028,6 +1043,12 @@ h1 {
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 4px 10px;
+}
+.meta-pill-privacy {
+  background: var(--unmatched-bg);
+  border-color: var(--unmatched-border);
+  color: var(--unmatched-ink);
+  font-weight: 600;
 }
 .banner-partial {
   background: var(--quarantined-bg);
@@ -1450,6 +1471,7 @@ _JS = """
   }
   var report = JSON.parse(dataNode.textContent || "{}");
   var recordsMap = report.records || {};
+  var privacyMode = Boolean(report.privacy_mode);
   var state = { tab: "all", query: "" };
 
   function el(tag, className, text) {
@@ -1488,8 +1510,10 @@ _JS = """
         parts.push(rec.value_date || "");
         parts.push(rec.amount_formatted || "");
         parts.push(rec.currency || "");
-        parts.push(rec.description || "");
-        parts.push(rec.counterparty || "");
+        if (!privacyMode) {
+          parts.push(rec.description || "");
+          parts.push(rec.counterparty || "");
+        }
       }
     });
     return parts;
@@ -1527,10 +1551,10 @@ _JS = """
       top.appendChild(dateSpan);
       top.appendChild(el("span", "record-amount mono", rec.amount_formatted || ""));
       li.appendChild(top);
-      if (rec.description) {
+      if (!privacyMode && rec.description) {
         li.appendChild(el("div", "record-desc", rec.description));
       }
-      if (rec.counterparty) {
+      if (!privacyMode && rec.counterparty) {
         li.appendChild(el("div", "record-cp", "Contraparte: " + rec.counterparty));
       }
       li.appendChild(el("div", "record-id-sub mono", rid));
@@ -1715,13 +1739,14 @@ _JS = """
     var hasEnrichment = filtered.some(function (item) {
       return Boolean(getRecord(item.side, item.record_id));
     });
+    var showDescCol = hasEnrichment && !privacyMode;
     var section = el("section", "report-section");
     section.appendChild(el("h2", "section-title", "Sem vínculo (" + filtered.length + ")"));
     var wrap = el("div", "table-wrap");
     var table = el("table", "data-table");
     var thead = el("thead", "");
     var hRow = el("tr", "");
-    var headers = hasEnrichment
+    var headers = showDescCol
       ? [
           "Registro",
           "Lado",
@@ -1732,7 +1757,9 @@ _JS = """
           "Candidato mais próximo",
           "Detalhe"
         ]
-      : ["Registro", "Lado", "Motivo", "Candidato mais próximo", "Detalhe"];
+      : hasEnrichment
+        ? ["Registro", "Lado", "Data", "Valor", "Motivo", "Candidato mais próximo", "Detalhe"]
+        : ["Registro", "Lado", "Motivo", "Candidato mais próximo", "Detalhe"];
     headers.forEach(function (label) {
       hRow.appendChild(el("th", "", label));
     });
@@ -1751,12 +1778,14 @@ _JS = """
         tr.appendChild(el("td", "mono nowrap", rec && rec.booking_date ? rec.booking_date : "—"));
         var recAmt = rec && rec.amount_formatted ? rec.amount_formatted : "—";
         tr.appendChild(el("td", "mono strong nowrap", recAmt));
-        var descTd = el("td", "");
-        descTd.appendChild(el("div", "", rec && rec.description ? rec.description : "—"));
-        if (rec && rec.counterparty) {
-          descTd.appendChild(el("div", "record-cp", "Contraparte: " + rec.counterparty));
+        if (showDescCol) {
+          var descTd = el("td", "");
+          descTd.appendChild(el("div", "", rec && rec.description ? rec.description : "—"));
+          if (rec && rec.counterparty) {
+            descTd.appendChild(el("div", "record-cp", "Contraparte: " + rec.counterparty));
+          }
+          tr.appendChild(descTd);
         }
-        tr.appendChild(descTd);
       }
       tr.appendChild(el("td", "mono", item.reason_code));
       var nearTd = el("td", "mono");
@@ -1974,6 +2003,7 @@ class HtmlResultExporter:
             "confirmed": confirmed_list,
             "metrics": _serialize_metrics(result.metrics),
             "partial_result": len(result.quarantined) > 0,
+            "privacy_mode": redact,
             "quarantined": quarantined_list,
             "records": records_json,
             "schema_version": _clean_schema_version(
@@ -2076,6 +2106,18 @@ class HtmlResultExporter:
         esc_left_sha = _esc(_clean_sha256_metadata(audit.left_source_sha256, redact_pii=redact))
         esc_right_sha = _esc(_clean_sha256_metadata(audit.right_source_sha256, redact_pii=redact))
 
+        privacy_pill = (
+            '<span class="meta-pill meta-pill-privacy">'
+            "privacidade: ativa (texto livre oculto)</span>\n"
+            if redact
+            else ""
+        )
+        search_placeholder = (
+            "Filtrar por ID, data, valor, regra ou motivo..."
+            if redact
+            else "Filtrar por ID, data, valor, descrição, regra ou motivo..."
+        )
+
         document = (
             "<!DOCTYPE html>\n"
             '<html lang="pt-BR">\n'
@@ -2097,6 +2139,7 @@ class HtmlResultExporter:
             f'<span class="meta-pill mono">motor: {esc_engine}</span>\n'
             f'<span class="meta-pill mono">schema: {esc_schema}</span>\n'
             f'<span class="meta-pill mono">seed: {audit.seed}</span>\n'
+            f"{privacy_pill}"
             "</div>\n"
             "</header>\n"
             f"{partial_banner}\n"
@@ -2163,7 +2206,7 @@ class HtmlResultExporter:
             "</div>\n"
             '<div class="search-box">\n'
             '<input id="lastro-search" class="search-input" type="search" '
-            'placeholder="Filtrar por ID, data, valor, descrição, regra ou motivo..." '
+            f'placeholder="{search_placeholder}" '
             'aria-label="Filtrar itens do relatório">\n'
             "</div>\n"
             "</section>\n"
