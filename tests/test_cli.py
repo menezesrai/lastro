@@ -3049,6 +3049,7 @@ class TestCliUi:
         assert code == EXIT_OK
         assert "--host" in captured.out
         assert "--port" in captured.out
+        assert "--browser" in captured.out
         assert "--no-browser" in captured.out
 
     def test_ui_rejects_non_loopback_host(self, capsys: pytest.CaptureFixture[str]) -> None:
@@ -3056,6 +3057,79 @@ class TestCliUi:
         captured = capsys.readouterr()
         assert code == EXIT_CONFIG_ERROR
         assert "[UI_NON_LOOPBACK_HOST]" in captured.err
+
+    def test_ui_rejects_mutually_exclusive_browser_flags(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code = main(["ui", "--browser", "--no-browser"])
+        captured = capsys.readouterr()
+        assert code == EXIT_CONFIG_ERROR
+        assert "[CLI_ARGUMENT_ERROR]" in captured.err
+
+    def test_ui_browser_flag_opens_standard_browser_mode(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        cli_main_mod = sys.modules["lastro.cli.main"]
+
+        called: list[tuple[bool, bool]] = []
+
+        def _fake_run_ui_server(
+            config: object,
+            *,
+            open_browser: bool = True,
+            on_ready: object = None,
+        ) -> None:
+            from lastro.ui.server import UIServerConfig
+
+            assert isinstance(config, UIServerConfig)
+            called.append((open_browser, config.window_controls))
+            if callable(on_ready):
+                on_ready("http://127.0.0.1:54321")
+
+        monkeypatch.setattr(cli_main_mod, "run_ui_server", _fake_run_ui_server)
+        code = main(["ui", "--host", "127.0.0.1", "--port", "0", "--browser"])
+        captured = capsys.readouterr()
+        assert code == EXIT_OK
+        assert called == [(True, False)]
+        assert "http://127.0.0.1:54321" in captured.out
+
+    def test_ui_default_falls_back_cleanly_when_pywebview_missing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        import importlib
+
+        from lastro.ui import desktop as desktop_mod
+
+        opened_browser: list[bool] = []
+
+        def _fail_import(name: str) -> object:
+            if name == "webview":
+                raise ImportError("No module named 'webview'")
+            raise AssertionError(f"Unexpected import: {name}")
+
+        def _fake_run_ui_server(
+            config: object = None,
+            *,
+            open_browser: bool = True,
+            on_ready: object = None,
+        ) -> None:
+            opened_browser.append(open_browser)
+            if callable(on_ready):
+                on_ready("http://127.0.0.1:54322")
+
+        monkeypatch.setattr(importlib, "import_module", _fail_import)
+        monkeypatch.setattr(desktop_mod, "run_ui_server", _fake_run_ui_server)
+
+        code = main(["ui", "--host", "127.0.0.1", "--port", "0"])
+        captured = capsys.readouterr()
+        assert code == EXIT_OK
+        assert opened_browser == [True]
+        assert "pywebview" in captured.out
+        assert "http://127.0.0.1:54322" in captured.out
 
     def test_ui_announces_loopback_url_without_leaking_token_or_temp_path(
         self,

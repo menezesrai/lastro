@@ -78,7 +78,13 @@ from lastro.io.xlsx_loader import XlsxLoadOptions, XlsxRecordLoader
 from lastro.ports.ingestion import LoadOutput
 from lastro.security.paths import atomic_write_bytes
 from lastro.security.redaction import redact_text
-from lastro.ui.assets import load_app_css, load_app_js, render_index_html
+from lastro.ui.assets import (
+    load_app_css,
+    load_app_ico,
+    load_app_js,
+    load_app_svg,
+    render_index_html,
+)
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB
@@ -328,6 +334,23 @@ def _build_preset_configs() -> dict[str, dict[str, JsonValue]]:
 
 
 @dataclass(frozen=True, slots=True)
+class WindowControlCallbacks:
+    """Optional desktop window action callbacks bound to `/api/window/*`."""
+
+    on_minimize: Callable[[], None]
+    on_toggle_maximize: Callable[[], bool]
+    on_close: Callable[[], None]
+
+    def __post_init__(self) -> None:
+        if not callable(self.on_minimize):
+            raise TypeError("on_minimize must be callable")
+        if not callable(self.on_toggle_maximize):
+            raise TypeError("on_toggle_maximize must be callable")
+        if not callable(self.on_close):
+            raise TypeError("on_close must be callable")
+
+
+@dataclass(frozen=True, slots=True)
 class UIServerConfig:
     """Validated loopback-only configuration for `LastroUIServer`."""
 
@@ -335,6 +358,8 @@ class UIServerConfig:
     port: int = 0
     max_upload_bytes: int = _DEFAULT_MAX_UPLOAD_BYTES
     max_api_json_bytes: int = _DEFAULT_MAX_API_JSON_BYTES
+    window_controls: bool = False
+    window_callbacks: WindowControlCallbacks | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.host, str) or not self.host.strip():
@@ -370,6 +395,18 @@ class UIServerConfig:
                 "max_api_json_bytes deve ser um inteiro positivo.",
                 code="INVALID_UI_LIMIT",
                 safe_context={"field": "max_api_json_bytes"},
+            )
+        if not isinstance(self.window_controls, bool):
+            raise TypeError(
+                "window_controls must be bool, "
+                f"got {type(self.window_controls).__name__}"
+            )
+        if self.window_callbacks is not None and not isinstance(
+            self.window_callbacks, WindowControlCallbacks
+        ):
+            raise TypeError(
+                "window_callbacks must be WindowControlCallbacks | None, "
+                f"got {type(self.window_callbacks).__name__}"
             )
 
 
@@ -1817,7 +1854,22 @@ class _LastroHTTPServer(ThreadingHTTPServer):
         self.session_token = session_token
         self.session = session
         self._preset_configs = _build_preset_configs()
+        self._window_callbacks_lock = threading.Lock()
+        self._window_callbacks: WindowControlCallbacks | None = config.window_callbacks
         super().__init__(server_address, _LastroUIRequestHandler)
+
+    def get_window_callbacks(self) -> WindowControlCallbacks | None:
+        with self._window_callbacks_lock:
+            return self._window_callbacks
+
+    def set_window_callbacks(self, callbacks: WindowControlCallbacks | None) -> None:
+        if callbacks is not None and not isinstance(callbacks, WindowControlCallbacks):
+            raise TypeError(
+                "callbacks must be WindowControlCallbacks | None, "
+                f"got {type(callbacks).__name__}"
+            )
+        with self._window_callbacks_lock:
+            self._window_callbacks = callbacks
 
     @property
     def allowed_hosts(self) -> frozenset[str]:
@@ -2011,6 +2063,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                 html_bytes = render_index_html(
                     session_token=self._app_server.session_token,
                     version=__version__,
+                    window_controls=self._app_server.ui_config.window_controls,
                 )
                 self._send_bytes(
                     int(HTTPStatus.OK),
@@ -2032,6 +2085,20 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                     content_type="application/javascript; charset=utf-8",
                 )
                 return
+            if route == "/static/lastro.svg":
+                self._send_bytes(
+                    int(HTTPStatus.OK),
+                    load_app_svg(),
+                    content_type="image/svg+xml",
+                )
+                return
+            if route == "/static/lastro.ico":
+                self._send_bytes(
+                    int(HTTPStatus.OK),
+                    load_app_ico(),
+                    content_type="image/x-icon",
+                )
+                return
             if route == "/api/health":
                 self._send_json(
                     int(HTTPStatus.OK),
@@ -2041,6 +2108,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                         "presets": list(_UI_PRESET_IDS),
                         "preset_configs": dict(self._app_server._preset_configs),
                         "max_upload_bytes": self._app_server.ui_config.max_upload_bytes,
+                        "window_controls": self._app_server.ui_config.window_controls,
                     },
                 )
                 return
@@ -2093,6 +2161,13 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                 return
             if route == "/api/export/toml":
                 self._handle_export_toml()
+                return
+            if route in {
+                "/api/window/minimize",
+                "/api/window/toggle-maximize",
+                "/api/window/close",
+            }:
+                self._handle_window_action(route)
                 return
             self._send_error_json(
                 int(HTTPStatus.NOT_FOUND),
@@ -2629,6 +2704,34 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _handle_window_action(self, route: str) -> None:
+        if self.headers.get("Content-Length") is not None:
+            drained = self._read_bounded_body(max_bytes=4_096)
+            if drained is None:
+                return
+
+        callbacks = self._app_server.get_window_callbacks()
+        if not self._app_server.ui_config.window_controls or callbacks is None:
+            self._send_error_json(
+                int(HTTPStatus.NOT_FOUND),
+                "WINDOW_CONTROLS_DISABLED",
+                "Controles de janela nativa não estão ativos nesta sessão.",
+            )
+            return
+
+        if route == "/api/window/minimize":
+            callbacks.on_minimize()
+            self._send_json(int(HTTPStatus.OK), {"ok": True})
+            return
+
+        if route == "/api/window/toggle-maximize":
+            maximized = bool(callbacks.on_toggle_maximize())
+            self._send_json(int(HTTPStatus.OK), {"ok": True, "maximized": maximized})
+            return
+
+        callbacks.on_close()
+        self._send_json(int(HTTPStatus.OK), {"ok": True})
+
 
 class LastroUIServer:
     """Managed loopback-only local web server with isolated temporary session storage."""
@@ -2684,6 +2787,10 @@ class LastroUIServer:
     @property
     def temp_dir(self) -> Path:
         return self._session.temp_dir
+
+    def set_window_callbacks(self, callbacks: WindowControlCallbacks | None) -> None:
+        """Bind or clear native desktop window callbacks for `/api/window/*`."""
+        self._httpd.set_window_callbacks(callbacks)
 
     def start_background(self) -> None:
         """Start serving HTTP requests in a daemon background thread."""
@@ -2752,6 +2859,7 @@ def run_ui_server(
 __all__ = [
     "LastroUIServer",
     "UIServerConfig",
+    "WindowControlCallbacks",
     "create_ui_server",
     "run_ui_server",
 ]

@@ -5,32 +5,51 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <!--LASTRO_SESSION_META-->
   <meta name="lastro-version" content="__LASTRO_VERSION__">
-  <title>Lastro.</title>
+  <title>Lastro</title>
+  <link rel="icon" type="image/svg+xml" href="/static/lastro.svg">
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="topbar-left">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-              <rect width="24" height="24" rx="6" fill="#2563eb"/>
-              <path d="M9.6 16.5L13.1 7.5" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round"/>
-              <path d="M13.7 16.5L15.7 11.4" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round"/>
-            </svg>
-          </span>
-          <h1 class="brand-name">Lastro<span class="brand-dot">.</span></h1>
-        </div>
-        <span class="topbar-sep" aria-hidden="true"></span>
-        <span id="top-context" class="topbar-context">Nova conciliação</span>
+        <button type="button" id="btn-toggle-files" class="btn-ghost btn-icon" aria-expanded="false" aria-label="Arquivos" title="Arquivos" hidden>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/>
+            <path d="M17 21v-7H7v7"/>
+            <path d="M7 3v5h8V3"/>
+          </svg>
+        </button>
+        <button type="button" id="btn-toggle-settings" class="btn-ghost btn-icon" aria-expanded="false" aria-controls="settings-drawer" aria-label="Configurações" title="Configurações">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 .99-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51.99H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+          </svg>
+          <span id="settings-dot" class="settings-dot" aria-hidden="true" hidden></span>
+        </button>
       </div>
 
-      <div class="topbar-actions">
-        <button type="button" id="btn-toggle-files" class="btn-ghost" aria-expanded="false" hidden>Arquivos</button>
-        <button type="button" id="btn-toggle-settings" class="btn-ghost" aria-expanded="false" aria-controls="settings-drawer">
-          <span>Configurações</span>
-          <span id="settings-dot" class="settings-dot" aria-hidden="true" hidden></span>
+      <div class="topbar-drag-spacer pywebview-drag-region" aria-hidden="true"></div>
+
+      <div id="window-controls" class="window-controls" hidden>
+        <button type="button" id="btn-win-minimize" class="btn-win" aria-label="Minimizar" title="Minimizar">
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" aria-hidden="true">
+            <path d="M2 6h8"/>
+          </svg>
+        </button>
+        <button type="button" id="btn-win-maximize" class="btn-win" aria-label="Maximizar" title="Maximizar" aria-pressed="false">
+          <svg id="icon-win-maximize" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="2" width="8" height="8" rx="1"/>
+          </svg>
+          <svg id="icon-win-restore" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" aria-hidden="true" hidden>
+            <rect x="2" y="3.5" width="6.5" height="6.5" rx="0.8"/>
+            <path d="M3.5 3.5V2.5a.8.8 0 0 1 .8-.8H9.5a.8.8 0 0 1 .8.8v5.2a.8.8 0 0 1-.8.8H8.5"/>
+          </svg>
+        </button>
+        <button type="button" id="btn-win-close" class="btn-win btn-win-close" aria-label="Fechar" title="Fechar">
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" aria-hidden="true">
+            <path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/>
+          </svg>
         </button>
       </div>
     </div>
@@ -357,10 +376,11 @@
 
     <!-- Resultados -->
     <section id="results-section" class="results-section" aria-label="Resultados" hidden>
-      <div id="financial-summary" class="summary-strip"></div>
-
       <div class="filter-bar">
-        <input id="result-search" type="search" class="search-input" placeholder="Filtrar..." aria-label="Filtrar resultados">
+        <div class="filter-left">
+          <div id="financial-summary" class="summary-values"></div>
+          <input id="result-search" type="search" class="search-input" placeholder="Filtrar..." aria-label="Filtrar resultados">
+        </div>
         <div class="seg-group" role="tablist" aria-label="Filtro por categoria">
           <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-tab="all">Todos</button>
           <button type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="confirmed">Confirmados</button>

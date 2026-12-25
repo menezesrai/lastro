@@ -89,70 +89,81 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
+}
+
+body.is-desktop .topbar-inner {
+  max-width: none;
+  padding: 0 14px;
 }
 
 .topbar-left {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  min-width: 0;
-}
-
-.brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-  flex-shrink: 0;
-}
-
-.brand-mark {
-  display: inline-flex;
-  width: 24px;
-  height: 24px;
-}
-
-.brand-name {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: -0.025em;
-  color: var(--text);
-}
-
-.brand-dot {
-  color: var(--brand-dot);
-}
-
-.topbar-sep {
-  width: 1px;
-  height: 16px;
-  background: var(--border-ctl);
-  flex-shrink: 0;
-}
-
-.topbar-context {
-  color: var(--text-2);
-  font-size: 13.5px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.topbar-actions {
   display: flex;
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
 }
 
+.topbar-drag-spacer {
+  flex: 1 1 auto;
+  align-self: stretch;
+  min-width: 16px;
+}
+
+.pywebview-drag-region {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.btn-icon {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+}
+
 .settings-dot {
-  width: 6px;
-  height: 6px;
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   background: var(--brand-dot);
-  margin-left: 6px;
+  pointer-events: none;
+}
+
+.window-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
   flex-shrink: 0;
+}
+
+.btn-win {
+  appearance: none;
+  width: 30px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.btn-win:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.btn-win-close:hover {
+  background: rgba(201, 74, 74, 0.2);
+  color: var(--neg);
 }
 
 /* Workspace */
@@ -715,68 +726,46 @@ summary:focus-visible,
   cursor: pointer;
 }
 
-/* Financial Summary: pure borderless typographic strip */
-.summary-strip {
+/* Filter bar + primary total (clean single strip above table) */
+.filter-bar {
   display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin-bottom: 28px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px 20px;
+  margin-bottom: 18px;
 }
 
-.summary-line {
+.filter-left {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  justify-content: space-between;
-  gap: 12px 24px;
+  gap: 10px 20px;
+  min-width: 0;
+}
+
+.summary-values {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 14px;
 }
 
 .summary-total {
-  font-size: 22px;
+  font-size: 20px;
   font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--text);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .summary-total.is-neg {
   color: var(--neg);
 }
 
-.summary-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 8px;
-  font-size: 13.5px;
-  color: var(--text-2);
-  font-variant-numeric: tabular-nums;
-}
-
-.summary-sep {
-  color: var(--text-3);
-}
-
-.summary-warn {
-  color: var(--warn);
-}
-
-.summary-neg {
-  color: var(--neg);
-}
-
-/* Filter bar (exact Fluxo. Location | Segmented controls) */
-.filter-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  margin-bottom: 18px;
-}
-
 .search-input {
-  width: 240px;
+  width: 200px;
   max-width: 100%;
   height: 34px;
   padding: 0 2px;

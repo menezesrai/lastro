@@ -3,6 +3,13 @@
 (function () {
   const tokenMeta = document.querySelector('meta[name="lastro-token"]');
   const SESSION_TOKEN = tokenMeta ? tokenMeta.getAttribute("content") || "" : "";
+  const windowControlsMeta = document.querySelector('meta[name="lastro-window-controls"]');
+  const HAS_SERVER_WINDOW_CONTROLS = Boolean(
+    windowControlsMeta && windowControlsMeta.getAttribute("content") === "1"
+  );
+  const HAS_PREVIEW_WINDOW_CONTROLS =
+    new URLSearchParams(window.location.search).get("desktop") === "1";
+  const SHOW_WINDOW_CONTROLS = HAS_SERVER_WINDOW_CONTROLS || HAS_PREVIEW_WINDOW_CONTROLS;
 
   const INTERNAL_HASH_ID_RE = /^(?:left|right)-[0-9a-f]{12,}#\d+$/i;
 
@@ -91,15 +98,6 @@
     return String(whole) + "," + frac;
   }
 
-  function stripCurrencyPrefix(formatted, currency) {
-    const raw = String(formatted || "");
-    if (!currency) {
-      return raw;
-    }
-    const prefix = currency + " ";
-    return raw.indexOf(prefix) === 0 ? raw.slice(prefix.length) : raw;
-  }
-
   function isNegativeFormatted(formatted) {
     return String(formatted || "").indexOf("-") !== -1;
   }
@@ -139,21 +137,6 @@
     uploadSection.hidden = !open;
     btn.classList.toggle("is-active", open);
     btn.setAttribute("aria-expanded", open ? "true" : "false");
-  }
-
-  function updateTopContext() {
-    if (!state.lastResult) {
-      byId("top-context").textContent = "Nova conciliação";
-      return;
-    }
-    const parts = [];
-    if (state.slots.left && state.slots.left.display_name) {
-      parts.push(state.slots.left.display_name);
-    }
-    if (state.slots.right && state.slots.right.display_name) {
-      parts.push(state.slots.right.display_name);
-    }
-    byId("top-context").textContent = parts.length > 0 ? parts.join(" · ") : "Conciliação";
   }
 
   function totalPendingDecisions() {
@@ -338,7 +321,6 @@
         if (state.lastResult) {
           state.dirtyConfig = true;
         }
-        updateTopContext();
         updateFooter();
       } else if (slot === "config") {
         applyConfigToForm(data.config);
@@ -697,7 +679,6 @@
       byId("btn-toggle-files").hidden = false;
       byId("results-section").hidden = false;
 
-      updateTopContext();
       renderAllResults();
     } catch (err) {
       showAlert("Falha na conciliação", err.message, false);
@@ -797,83 +778,33 @@
     renderResultsList();
   }
 
-  function appendMetaSegment(parent, text, cls) {
-    if (parent.childNodes.length > 0) {
-      parent.appendChild(el("span", "summary-sep", "·"));
-    }
-    parent.appendChild(el("span", cls || "", text));
-  }
-
   function renderFinancialSummary(data) {
     const wrap = byId("financial-summary");
     wrap.replaceChildren();
     const finRows = (data.summary && data.summary.financial_by_currency) || [];
-    const metrics = data.summary.metrics;
 
     if (finRows.length === 0) {
-      wrap.appendChild(el("div", "summary-meta", "Sem lançamentos ativos"));
+      wrap.hidden = true;
       return;
     }
 
+    wrap.hidden = false;
     finRows.forEach(function (fin) {
-      const line = el("div", "summary-line");
       const totalStr = fin.confirmed_right_formatted || fin.currency + " 0,00";
       const totalNode = el(
         "span",
         "summary-total" + (isNegativeFormatted(totalStr) ? " is-neg" : ""),
         totalStr
       );
-      totalNode.title =
-        "Bruto " +
-        fin.confirmed_left_formatted +
-        " · Residual " +
-        fin.confirmed_residual_formatted;
-      line.appendChild(totalNode);
-
-      const meta = el("div", "summary-meta");
-      const confLabel =
-        fin.confirmed_groups === 1
-          ? "1 confirmado"
-          : String(fin.confirmed_groups) + " confirmados";
-      appendMetaSegment(meta, confLabel, "");
-
+      const tipParts = ["Bruto " + fin.confirmed_left_formatted];
       if (fin.confirmed_fee_minor && fin.confirmed_fee_minor !== 0) {
-        appendMetaSegment(
-          meta,
-          "Taxas " + stripCurrencyPrefix(fin.confirmed_fee_formatted, fin.currency),
-          ""
-        );
+        tipParts.push("Taxas " + fin.confirmed_fee_formatted);
       }
-
-      if (metrics.ambiguous_cases > 0) {
-        appendMetaSegment(
-          meta,
-          metrics.ambiguous_cases === 1
-            ? "1 revisão"
-            : String(metrics.ambiguous_cases) + " revisões",
-          "summary-warn"
-        );
+      if (fin.confirmed_residual_minor && fin.confirmed_residual_minor !== 0) {
+        tipParts.push("Residual " + fin.confirmed_residual_formatted);
       }
-
-      const unmCount = fin.unmatched_left_count + fin.unmatched_right_count;
-      if (unmCount > 0) {
-        appendMetaSegment(
-          meta,
-          unmCount === 1 ? "1 sem vínculo" : String(unmCount) + " sem vínculo",
-          "summary-neg"
-        );
-      }
-
-      if (metrics.quarantined_total > 0) {
-        appendMetaSegment(
-          meta,
-          String(metrics.quarantined_total) + " quarentena",
-          "summary-neg"
-        );
-      }
-
-      line.appendChild(meta);
-      wrap.appendChild(line);
+      totalNode.title = tipParts.join(" · ");
+      wrap.appendChild(totalNode);
     });
   }
 
@@ -1503,7 +1434,81 @@
     });
   }
 
+  function updateMaximizeButton(isMaximized) {
+    const btn = byId("btn-win-maximize");
+    const maxIcon = byId("icon-win-maximize");
+    const restoreIcon = byId("icon-win-restore");
+    if (!btn || !maxIcon || !restoreIcon) {
+      return;
+    }
+    const label = isMaximized ? "Restaurar" : "Maximizar";
+    btn.setAttribute("aria-label", label);
+    btn.title = label;
+    btn.setAttribute("aria-pressed", isMaximized ? "true" : "false");
+    maxIcon.hidden = isMaximized;
+    restoreIcon.hidden = !isMaximized;
+  }
+
+  async function callWindowAction(action) {
+    if (!HAS_SERVER_WINDOW_CONTROLS) {
+      return null;
+    }
+    try {
+      const response = await apiFetch("/api/window/" + action, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      return await response.json();
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  async function toggleWindowMaximize() {
+    const data = await callWindowAction("toggle-maximize");
+    if (data && typeof data.maximized === "boolean") {
+      updateMaximizeButton(data.maximized);
+    }
+  }
+
+  function wireWindowControls() {
+    const wrap = byId("window-controls");
+    if (!wrap || !SHOW_WINDOW_CONTROLS) {
+      return;
+    }
+    document.body.classList.add("is-desktop");
+    wrap.hidden = false;
+
+    const minBtn = byId("btn-win-minimize");
+    const maxBtn = byId("btn-win-maximize");
+    const closeBtn = byId("btn-win-close");
+
+    if (minBtn) {
+      minBtn.addEventListener("click", function () {
+        callWindowAction("minimize");
+      });
+    }
+    if (maxBtn) {
+      maxBtn.addEventListener("click", function () {
+        toggleWindowMaximize();
+      });
+    }
+    if (closeBtn) {
+      closeBtn.addEventListener("click", function () {
+        callWindowAction("close");
+      });
+    }
+
+    document.querySelectorAll(".pywebview-drag-region").forEach(function (region) {
+      region.addEventListener("dblclick", function () {
+        toggleWindowMaximize();
+      });
+    });
+  }
+
   async function init() {
+    wireWindowControls();
     wireDropzone("left");
     wireDropzone("right");
 
@@ -1682,7 +1687,6 @@
     } catch (_err) {
       // Health check is advisory on boot
     }
-    updateTopContext();
     updateFooter();
   }
 

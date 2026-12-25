@@ -60,6 +60,7 @@ from lastro.io.xlsx_loader import XlsxLoadOptions, XlsxRecordLoader
 from lastro.ports.ingestion import LoadOutput
 from lastro.security.paths import atomic_write_bytes, resolve_safe_path
 from lastro.security.redaction import redact_text
+from lastro.ui.desktop import run_ui_desktop
 from lastro.ui.server import UIServerConfig, run_ui_server
 
 EXIT_OK = 0
@@ -1117,7 +1118,7 @@ def _handle_run(args: argparse.Namespace) -> int:
         redact_csv_pii=redact_csv,
         redact_json_pii=redact_json,
         csv_delimiter=csv_delimiter,
-        html_title="Lastro — Relatório de Conciliação",
+        html_title="Relatório de Conciliação",
         records=all_records,
         trusted_record_ids=trusted_record_ids,
     )
@@ -1348,7 +1349,7 @@ def _handle_bench(args: argparse.Namespace) -> int:
             overwrite=args.overwrite,
             base_dir=args.base_dir,
             redact_html_pii=True,
-            html_title=f"Lastro — Benchmark ({export_engine}, seed {export_seed})",
+            html_title=f"Benchmark ({export_engine}, seed {export_seed})",
             records=export_records,
             trusted_record_ids=export_trusted_ids,
         )
@@ -1748,7 +1749,7 @@ def _handle_init(args: argparse.Namespace) -> int:
 def _handle_ui(args: argparse.Namespace) -> int:
     config = UIServerConfig(host=args.host, port=args.port)
 
-    def _announce(url: str) -> None:
+    def _announce_server(url: str) -> None:
         sys.stdout.write(
             f"Lastro UI rodando localmente em {url}\n"
             "Seus arquivos são processados 100% neste computador.\n"
@@ -1756,10 +1757,38 @@ def _handle_ui(args: argparse.Namespace) -> int:
         )
         sys.stdout.flush()
 
-    run_ui_server(
+    def _announce_desktop(url: str) -> None:
+        sys.stdout.write(
+            f"Lastro aberto em janela local ({url})\n"
+            "Seus arquivos são processados 100% neste computador.\n"
+        )
+        sys.stdout.flush()
+
+    def _announce_fallback(message: str) -> None:
+        sys.stdout.write(f"{message}\n")
+        sys.stdout.flush()
+
+    if args.no_browser:
+        run_ui_server(
+            config,
+            open_browser=False,
+            on_ready=_announce_server,
+        )
+        return EXIT_OK
+
+    if args.browser:
+        run_ui_server(
+            config,
+            open_browser=True,
+            on_ready=_announce_server,
+        )
+        return EXIT_OK
+
+    run_ui_desktop(
         config,
-        open_browser=not args.no_browser,
-        on_ready=_announce,
+        on_ready=_announce_desktop,
+        on_fallback=_announce_fallback,
+        fallback_to_browser=True,
     )
     return EXIT_OK
 
@@ -2419,10 +2448,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     ui_parser = subparsers.add_parser(
         "ui",
-        help="Abre o aplicativo web local do Lastro no navegador (100%% offline e loopback).",
+        help="Abre o aplicativo local do Lastro em janela nativa ou navegador (100%% offline).",
         description=(
-            "Inicia o servidor web local exclusivo em loopback para conciliar arquivos CSV, "
-            "Excel (.xlsx) e OFX diretamente no navegador, sem comandos de terminal."
+            "Inicia o servidor local exclusivo em loopback para conciliar arquivos CSV, "
+            "Excel (.xlsx) e OFX em janela nativa desktop ou no navegador padrão."
         ),
         epilog=_CLI_EXAMPLES,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2441,11 +2470,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Porta TCP local (0 escolhe automaticamente uma porta livre; padrão: 0).",
     )
-    ui_parser.add_argument(
+    ui_mode_group = ui_parser.add_mutually_exclusive_group()
+    ui_mode_group.add_argument(
+        "--browser",
+        action="store_true",
+        default=False,
+        help="Abre no navegador padrão em vez da janela desktop nativa.",
+    )
+    ui_mode_group.add_argument(
         "--no-browser",
         action="store_true",
         default=False,
-        help="Inicia o servidor local sem abrir o navegador automaticamente.",
+        help="Inicia o servidor local sem abrir janela desktop nem navegador automaticamente.",
     )
 
     return parser

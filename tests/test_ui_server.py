@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import http.client
+import importlib
 import json
 import re
 import sys
@@ -19,7 +20,13 @@ from lastro import __version__
 from lastro.domain.errors import ConfigurationError
 from lastro.io.config_loader import load_run_config
 from lastro.io.decisions_loader import load_manual_decisions
-from lastro.ui import LastroUIServer, UIServerConfig, create_ui_server
+from lastro.ui import (
+    LastroUIServer,
+    UIServerConfig,
+    WindowControlCallbacks,
+    create_ui_server,
+    run_ui_desktop,
+)
 
 _NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -216,6 +223,8 @@ class TestUIServerSecurity:
             for asset_path, expected_ct in (
                 ("/static/app.css", "text/css"),
                 ("/static/app.js", "application/javascript"),
+                ("/static/lastro.svg", "image/svg+xml"),
+                ("/static/lastro.ico", "image/x-icon"),
             ):
                 st, hdrs, raw = _http_request(server, "GET", asset_path)
                 assert st == 200
@@ -229,8 +238,10 @@ class TestUIServerSecurity:
             health = json.loads(body_h.decode("utf-8"))
             assert health["ok"] is True
             assert health["version"] == __version__
+            assert health["window_controls"] is False
             assert "bradesco" in health["presets"]
             assert "stone" in health["presets"]
+            assert "lastro-window-controls" not in html
 
     def test_blocks_missing_token_wrong_token_bad_origin_fetch_site_and_host(self) -> None:
         with create_ui_server(UIServerConfig(host="127.0.0.1", port=0)) as server:
@@ -373,6 +384,215 @@ class TestUIServerSecurity:
         assert st == 200
         server.close()
         assert not temp_path.exists()
+
+    def test_window_control_routes_security_callbacks_and_disabled_mode(self) -> None:
+        # 1. Disabled by default (`window_controls=False`): GET / omits meta and routes return 404
+        with create_ui_server(UIServerConfig(host="127.0.0.1", port=0)) as browser_server:
+            st_get, _, body_get = _http_request(browser_server, "GET", "/")
+            assert st_get == 200
+            assert "lastro-window-controls" not in body_get.decode("utf-8")
+
+            for route in (
+                "/api/window/minimize",
+                "/api/window/toggle-maximize",
+                "/api/window/close",
+            ):
+                # Security checks still run before disabled check
+                st_no_tok, _, _ = _post_json(browser_server, route, {}, include_token=False)
+                assert st_no_tok == 403
+
+                st_dis, hdrs_dis, body_dis = _post_json(browser_server, route, {})
+                assert st_dis == 404
+                _assert_security_headers(hdrs_dis)
+                err = json.loads(body_dis.decode("utf-8"))["error"]
+                assert err["code"] == "WINDOW_CONTROLS_DISABLED"
+
+        # 2. Enabled with mocked callbacks in UIServerConfig
+        events: list[str] = []
+        maximized_state = [False]
+
+        def _on_minimize() -> None:
+            events.append("minimize")
+
+        def _on_toggle_maximize() -> bool:
+            maximized_state[0] = not maximized_state[0]
+            events.append(f"toggle:{maximized_state[0]}")
+            return maximized_state[0]
+
+        def _on_close() -> None:
+            events.append("close")
+
+        callbacks = WindowControlCallbacks(
+            on_minimize=_on_minimize,
+            on_toggle_maximize=_on_toggle_maximize,
+            on_close=_on_close,
+        )
+        cfg = UIServerConfig(
+            host="127.0.0.1",
+            port=0,
+            window_controls=True,
+            window_callbacks=callbacks,
+        )
+        with create_ui_server(cfg) as desktop_server:
+            st_idx, _, body_idx = _http_request(desktop_server, "GET", "/")
+            assert st_idx == 200
+            html = body_idx.decode("utf-8")
+            assert '<meta name="lastro-window-controls" content="1">' in html
+
+            st_h, _, body_h = _http_request(desktop_server, "GET", "/api/health")
+            assert st_h == 200
+            assert json.loads(body_h.decode("utf-8"))["window_controls"] is True
+
+            # Reject missing token, bad Origin, and bad Host
+            st_nt, _, _ = _post_json(
+                desktop_server, "/api/window/minimize", {}, include_token=False
+            )
+            assert st_nt == 403
+            st_orig, _, _ = _post_json(
+                desktop_server,
+                "/api/window/toggle-maximize",
+                {},
+                headers={"Origin": "https://evil.example"},
+            )
+            assert st_orig == 403
+            st_host, _, _ = _http_request(
+                desktop_server,
+                "POST",
+                "/api/window/close",
+                body=b"{}",
+                headers={"Content-Type": "application/json"},
+                override_host="evil.local",
+            )
+            assert st_host == 403
+            assert events == []
+
+            # Authenticated calls invoke callbacks cleanly
+            st_min, hdrs_min, body_min = _post_json(
+                desktop_server, "/api/window/minimize", {}
+            )
+            assert st_min == 200
+            _assert_security_headers(hdrs_min)
+            assert json.loads(body_min.decode("utf-8")) == {"ok": True}
+
+            st_max1, _, body_max1 = _post_json(
+                desktop_server, "/api/window/toggle-maximize", {}
+            )
+            assert st_max1 == 200
+            assert json.loads(body_max1.decode("utf-8")) == {"ok": True, "maximized": True}
+
+            st_max2, _, body_max2 = _post_json(
+                desktop_server, "/api/window/toggle-maximize", {}
+            )
+            assert st_max2 == 200
+            assert json.loads(body_max2.decode("utf-8")) == {"ok": True, "maximized": False}
+
+            st_cls, _, body_cls = _post_json(desktop_server, "/api/window/close", {})
+            assert st_cls == 200
+            assert json.loads(body_cls.decode("utf-8")) == {"ok": True}
+
+            assert events == ["minimize", "toggle:True", "toggle:False", "close"]
+
+    def test_run_ui_desktop_wires_frameless_window_and_falls_back_on_import_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from lastro.ui import desktop as desktop_mod
+
+        # 1. Fallback when pywebview cannot be imported
+        fallback_messages: list[str] = []
+        browser_calls: list[tuple[bool, bool]] = []
+
+        def _fail_import(name: str) -> object:
+            if name == "webview":
+                raise ImportError("No module named 'webview'")
+            raise AssertionError(f"Unexpected import: {name}")
+
+        def _fake_run_ui_server(
+            config: UIServerConfig | None = None,
+            *,
+            open_browser: bool = True,
+            on_ready: object = None,
+        ) -> None:
+            assert config is not None
+            browser_calls.append((open_browser, config.window_controls))
+
+        monkeypatch.setattr(importlib, "import_module", _fail_import)
+        monkeypatch.setattr(desktop_mod, "run_ui_server", _fake_run_ui_server)
+
+        launched = run_ui_desktop(
+            UIServerConfig(host="127.0.0.1", port=0),
+            on_fallback=fallback_messages.append,
+            fallback_to_browser=True,
+        )
+        assert launched is False
+        assert len(fallback_messages) == 1
+        assert "pywebview" in fallback_messages[0]
+        assert browser_calls == [(True, False)]
+
+        # 2. Frameless desktop window lifecycle with mocked webview module
+        created_kwargs: dict[str, object] = {}
+        window_actions: list[str] = []
+
+        class _FakeEvent:
+            def __init__(self) -> None:
+                self.handlers: list[object] = []
+
+            def __iadd__(self, handler: object) -> _FakeEvent:
+                self.handlers.append(handler)
+                return self
+
+        class _FakeEvents:
+            def __init__(self) -> None:
+                self.maximized = _FakeEvent()
+                self.restored = _FakeEvent()
+
+        class _FakeWindow:
+            def __init__(self) -> None:
+                self.events = _FakeEvents()
+
+            def minimize(self) -> None:
+                window_actions.append("minimize")
+
+            def maximize(self) -> None:
+                window_actions.append("maximize")
+
+            def restore(self) -> None:
+                window_actions.append("restore")
+
+            def destroy(self) -> None:
+                window_actions.append("destroy")
+
+        class _FakeWebviewModule:
+            def create_window(self, title: str, url: str | None = None, **kwargs: object) -> object:
+                created_kwargs["title"] = title
+                created_kwargs["url"] = url
+                created_kwargs.update(kwargs)
+                return _FakeWindow()
+
+            def start(self, **kwargs: object) -> None:
+                created_kwargs["start_kwargs"] = kwargs
+
+        ready_urls: list[str] = []
+        monkeypatch.setattr(
+            importlib,
+            "import_module",
+            lambda name: _FakeWebviewModule() if name == "webview" else None,
+        )
+        launched_ok = run_ui_desktop(
+            UIServerConfig(host="127.0.0.1", port=0),
+            on_ready=ready_urls.append,
+        )
+        assert launched_ok is True
+        assert len(ready_urls) == 1
+        assert ready_urls[0].startswith("http://127.0.0.1:")
+        assert created_kwargs["title"] == "Lastro"
+        assert created_kwargs["url"] == ready_urls[0]
+        assert created_kwargs["frameless"] is True
+        assert created_kwargs["easy_drag"] is False
+        assert created_kwargs["resizable"] is True
+        assert created_kwargs["background_color"] == "#111214"
+        assert created_kwargs["width"] == 1160
+        assert created_kwargs["height"] == 740
+        assert created_kwargs["min_size"] == (860, 560)
 
 
 class TestUIServerFunctionalFlow:
@@ -611,6 +831,40 @@ class TestUIPackagingAndStdlib:
         js_text = static_pkg.joinpath("app.js").read_text(encoding="utf-8")
 
         assert "<!--LASTRO_SESSION_META-->" in index_text
+        assert "<title>Lastro</title>" in index_text
+        assert '<link rel="icon" type="image/svg+xml" href="/static/lastro.svg">' in index_text
+        assert "brand-name" not in index_text
+        assert "brand-mark" not in index_text
+        assert "brand-dot" not in index_text
+        assert 'class="brand"' not in index_text
+        assert "topbar-sep" not in index_text
+        assert "topbar-actions" not in index_text
+        assert "top-context" not in index_text
+        assert "window-controls-sep" not in index_text
+        assert "Nova conciliação" not in index_text
+        assert "#2563eb" not in index_text
+        assert 'id="btn-toggle-files"' in index_text
+        assert 'aria-label="Arquivos"' in index_text
+        assert 'title="Arquivos"' in index_text
+        assert ">Arquivos<" not in index_text
+        assert 'id="btn-toggle-settings"' in index_text
+        assert 'aria-label="Configurações"' in index_text
+        assert 'title="Configurações"' in index_text
+        assert "<span>Configurações</span>" not in index_text
+        assert 'id="window-controls" class="window-controls" hidden' in index_text
+        assert 'id="btn-win-minimize"' in index_text
+        assert 'id="btn-win-maximize"' in index_text
+        assert 'id="btn-win-close"' in index_text
+        assert "pywebview-drag-region" in index_text
+        # Icons live on the left, drag spacer in the center, window controls on the right
+        pos_left = index_text.index('class="topbar-left"')
+        pos_files = index_text.index('id="btn-toggle-files"')
+        pos_settings = index_text.index('id="btn-toggle-settings"')
+        pos_drag = index_text.index('class="topbar-drag-spacer pywebview-drag-region"')
+        pos_win = index_text.index('id="window-controls"')
+        assert pos_left < pos_files < pos_settings < pos_drag < pos_win
+        assert 'class="summary-strip"' not in index_text
+        assert 'id="financial-summary" class="summary-values"' in index_text
         assert "step-number" not in index_text
         assert "Seus arquivos não saem deste computador" not in index_text
         assert "Conciliação financeira 100% local e offline" not in index_text
@@ -618,7 +872,6 @@ class TestUIPackagingAndStdlib:
             'id="settings-drawer" class="settings-drawer" aria-label="Configurações" hidden'
             in index_text
         )
-        assert 'id="btn-toggle-settings"' in index_text
         assert 'id="export-menu" class="menu-pop menu-up" hidden' in index_text
         assert 'data-tab="quarantined" hidden' in index_text
         assert "#111214" in css_text
@@ -626,10 +879,23 @@ class TestUIPackagingAndStdlib:
         assert "#23262d" in css_text
         assert "#26282e" in css_text
         assert "#f3f4f6" in css_text
+        assert ".window-controls-sep" not in css_text
+        assert ".brand-name" not in css_text
+        assert ".btn-win-close:hover" in css_text
+        assert ".topbar-sep" not in css_text
+        assert ".topbar-context" not in css_text
+        assert static_pkg.joinpath("lastro.svg").read_text(encoding="utf-8").startswith("<svg")
+        ico_bytes = static_pkg.joinpath("lastro.ico").read_bytes()
+        assert ico_bytes[:4] == b"\x00\x00\x01\x00"
         assert "tabular-nums" in css_text
         assert "table-layout: fixed" in css_text
         assert "[hidden]" in css_text
         assert "display: none !important" in css_text
+        assert "summary-meta" not in js_text
+        assert "appendMetaSegment" not in js_text
+        assert "updateTopContext" not in js_text
+        assert "/api/window/" in js_text
+        assert "dblclick" in js_text
         assert "formatDescriptionCounterparty" in js_text
         assert "INTERNAL_HASH_ID_RE" in js_text
         assert "TIE_WITHIN_EPSILON" in js_text

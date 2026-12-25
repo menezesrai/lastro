@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lastro"
-version = "1.3.1"
+version = "1.4.0"
 description = "Conciliacao financeira deterministica e auditavel sem chave unica comum."
 readme = "README.md"
 license = "MIT"
@@ -23,6 +23,9 @@ classifiers = [
     "Topic :: Office/Business :: Financial :: Accounting",
 ]
 dependencies = []
+
+[project.optional-dependencies]
+desktop = ["pywebview>=5.0"]
 
 [project.urls]
 Homepage = "https://github.com/menezesrai/lastro"

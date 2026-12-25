@@ -88,7 +88,7 @@ class HtmlExportOptions:
         escaped against XSS.
     """
 
-    title: str = "Lastro — Relatório de Conciliação"
+    title: str = "Relatório de Conciliação"
     overwrite: bool = False
     base_dir: Path | None = None
     redact_pii: bool = True
@@ -399,76 +399,36 @@ def _compute_financial_summary(
 
 
 def _render_financial_summary_html(summary_rows: Sequence[dict[str, JsonValue]]) -> str:
-    """Render a clean, borderless typographic financial summary strip per currency."""
+    """Render a compact, borderless primary total per currency with details in tooltip."""
     if not summary_rows:
         return ""
-    blocks: list[str] = []
+    totals: list[str] = []
     for row in summary_rows:
-        c_groups = row["confirmed_groups"]
         c_left = _esc(str(row["confirmed_left_formatted"]))
         c_right = _esc(str(row["confirmed_right_formatted"]))
-        c_fee = _esc(str(row["confirmed_fee_formatted"]))
-        c_res = _esc(str(row["confirmed_residual_formatted"]))
+        c_fee_minor = row["confirmed_fee_minor"]
+        c_res_minor = row["confirmed_residual_minor"]
         c_adj_minor = row["confirmed_adjustment_minor"]
         right_neg_cls = " is-neg" if "-" in str(row["confirmed_right_formatted"]) else ""
 
-        meta_parts: list[str] = [
-            f"<span>Confirmados ({c_groups}) · Bruto {c_left}</span>",
-            f"<span>Taxas {c_fee}</span>",
-            f"<span>Residual {c_res}</span>",
-        ]
+        tip_parts: list[str] = [f"Bruto {c_left}"]
+        if isinstance(c_fee_minor, int) and c_fee_minor != 0:
+            tip_parts.append(f"Taxas {_esc(str(row['confirmed_fee_formatted']))}")
         if isinstance(c_adj_minor, int) and c_adj_minor != 0:
-            adj_fmt = _esc(str(row["confirmed_adjustment_formatted"]))
-            meta_parts.append(f"<span>Ajuste {adj_fmt}</span>")
+            tip_parts.append(f"Ajuste {_esc(str(row['confirmed_adjustment_formatted']))}")
+        if isinstance(c_res_minor, int) and c_res_minor != 0:
+            tip_parts.append(f"Residual {_esc(str(row['confirmed_residual_formatted']))}")
 
-        amb_complete = bool(row["ambiguous_complete"])
-        amb_l_cnt = row["ambiguous_left_count"]
-        amb_r_cnt = row["ambiguous_right_count"]
-        if (
-            isinstance(amb_l_cnt, int)
-            and isinstance(amb_r_cnt, int)
-            and (amb_l_cnt > 0 or amb_r_cnt > 0)
-        ):
-            a_left = _esc(str(row["ambiguous_left_formatted"]))
-            a_right = _esc(str(row["ambiguous_right_formatted"]))
-            amb_note = "" if amb_complete else " (parcial)"
-            meta_parts.append(
-                f'<span class="summary-warn">Revisão {a_left} · D {a_right}{amb_note}</span>'
-            )
-
-        unm_l_cnt = row["unmatched_left_count"]
-        unm_r_cnt = row["unmatched_right_count"]
-        ack_cnt = row["unmatched_acknowledged_count"]
-        if (
-            isinstance(unm_l_cnt, int)
-            and isinstance(unm_r_cnt, int)
-            and (unm_l_cnt > 0 or unm_r_cnt > 0)
-        ):
-            u_left = _esc(str(row["unmatched_left_formatted"]))
-            u_right = _esc(str(row["unmatched_right_formatted"]))
-            meta_parts.append(
-                f'<span class="summary-neg">Sem vínculo E {u_left} · D {u_right}</span>'
-            )
-            if isinstance(ack_cnt, int) and ack_cnt > 0:
-                ack_l = _esc(str(row["unmatched_acknowledged_left_formatted"]))
-                ack_r = _esc(str(row["unmatched_acknowledged_right_formatted"]))
-                meta_parts.append(
-                    f"<span>Reconhecidos manualmente: {ack_cnt} (E {ack_l} · D {ack_r})</span>"
-                )
-
-        joined_meta = '<span class="summary-sep" aria-hidden="true">·</span>'.join(meta_parts)
-        blocks.append(
-            '<div class="summary-line">'
-            f'<span class="summary-total{right_neg_cls}">{c_right}</span>'
-            f'<div class="summary-meta">{joined_meta}</div>'
-            "</div>"
+        tooltip = " · ".join(tip_parts)
+        totals.append(
+            f'<span class="summary-total{right_neg_cls}" title="{tooltip}">{c_right}</span>'
         )
 
     return (
-        '<section class="summary-strip" aria-label="Resumo Financeiro">\n'
-        '<span class="sr-only">Resumo Financeiro</span>\n'
-        f'{"".join(blocks)}\n'
-        "</section>\n"
+        '<div class="summary-values" aria-label="Resumo Financeiro">'
+        '<span class="sr-only">Resumo Financeiro</span>'
+        f'{"".join(totals)}'
+        "</div>\n"
     )
 
 
@@ -1222,8 +1182,6 @@ _CSS = """
   --primary-bg: #f3f4f6;
   --primary-hover: #ffffff;
   --primary-text: #111214;
-  --brand: #2563eb;
-  --brand-dot: #60a5fa;
   --warn: #e5a93c;
   --neg: #e06c53;
   --radius: 7px;
@@ -1279,10 +1237,8 @@ body {
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
   flex-shrink: 0;
 }
-.brand-mark { display: inline-flex; width: 24px; height: 24px; }
 .brand-name {
   margin: 0;
   font-size: 18px;
@@ -1290,7 +1246,6 @@ body {
   letter-spacing: -0.025em;
   color: var(--text);
 }
-.brand-dot { color: var(--brand-dot); }
 .topbar-sep {
   width: 1px;
   height: 16px;
@@ -1333,49 +1288,38 @@ body {
 }
 .banner-partial strong { color: var(--neg); font-weight: 600; }
 .banner-partial span { color: var(--text-2); }
-.summary-strip {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin-bottom: 28px;
-}
-.summary-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px 24px;
-}
-.summary-total {
-  font-size: 22px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
-}
-.summary-total.is-neg { color: var(--neg); }
-.summary-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 8px;
-  font-size: 13.5px;
-  color: var(--text-2);
-  font-variant-numeric: tabular-nums;
-}
-.summary-sep { color: var(--text-3); }
-.summary-warn { color: var(--warn); }
-.summary-neg { color: var(--neg); }
 .toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 14px 20px;
   margin-bottom: 18px;
 }
+.toolbar-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px 20px;
+  min-width: 0;
+}
+.summary-values {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 14px;
+}
+.summary-total {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.summary-total.is-neg { color: var(--neg); }
 .search-input {
-  width: 240px;
+  width: 200px;
   max-width: 100%;
   height: 34px;
   padding: 0 2px;
@@ -2811,15 +2755,6 @@ class HtmlResultExporter:
             if redact
             else '<span class="privacy-status">Texto completo</span>\n'
         )
-        brand_svg = (
-            '<svg width="24" height="24" viewBox="0 0 24 24" fill="none">'
-            '<rect width="24" height="24" rx="6" fill="#2563eb"/>'
-            '<path d="M9.6 16.5L13.1 7.5" stroke="#ffffff" stroke-width="2.1" '
-            'stroke-linecap="round"/>'
-            '<path d="M13.7 16.5L15.7 11.4" stroke="#ffffff" stroke-width="2.1" '
-            'stroke-linecap="round"/>'
-            "</svg>"
-        )
 
         document = (
             "<!DOCTYPE html>\n"
@@ -2836,8 +2771,7 @@ class HtmlResultExporter:
             '<div class="topbar-inner">\n'
             '<div class="topbar-left">\n'
             '<div class="brand">\n'
-            f'<span class="brand-mark" aria-hidden="true">{brand_svg}</span>\n'
-            '<span class="brand-name">Lastro<span class="brand-dot">.</span></span>\n'
+            '<span class="brand-name">Lastro</span>\n'
             "</div>\n"
             '<span class="topbar-sep" aria-hidden="true"></span>\n'
             f'<h1 class="topbar-title">{esc_title}</h1>\n'
@@ -2847,10 +2781,12 @@ class HtmlResultExporter:
             "</header>\n"
             '<main class="page">\n'
             f"{partial_banner}\n"
-            f"{financial_summary_html}"
             '<section class="toolbar" aria-label="Filtros do relatório">\n'
+            '<div class="toolbar-left">\n'
+            f"{financial_summary_html}"
             '<input id="lastro-search" class="search-input" type="search" '
             'placeholder="Filtrar..." aria-label="Filtrar itens do relatório">\n'
+            "</div>\n"
             '<div class="tabs" role="tablist">\n'
             f'<button type="button" class="tab-btn is-active" role="tab" aria-selected="true" '
             f'data-tab="all">Todos ({total_items})</button>\n'

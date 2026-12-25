@@ -2,9 +2,9 @@
 
 Ferramenta em Python para conciliar planilhas ou exportações de ERP (CSV ou Excel `.xlsx`) com extratos bancários (OFX, CSV ou `.xlsx`) rodando 100% local, mesmo quando os dois arquivos não têm um ID em comum.
 
-Na prática, conciliação quebra fácil por causa das regras do dia a dia: um lançamento cai dias depois por causa de fim de semana ou feriado, a maquininha desconta taxa ou várias vendas caem juntas em um único depósito. O Lastro faz todas as contas em centavos inteiros (sem `float`), casa pares 1:1 e lotes `N:1`/`1:N` dentro da janela e das taxas configuradas, e separa qualquer empate ou dúvida para revisão manual em vez de chutar.
+O app consegue ler arquivos de extrato (OFX, CSV ou Excel) e planilha/ERP, faz as contas em centavos precisamente e lida com atraso de feriado/fim de semana, taxa de maquininha e vendas agrupadas em lote. Ele também separa casos ambíguos ou duplicados para revisão manual, e consegue isolar linhas com dados inválidos em quarentena.
 
-Roda 100% offline usando apenas a biblioteca padrão do Python 3.11+ (zero dependências externas) e tem licença MIT.
+Feito em Python 3.11+ usando só a biblioteca padrão no core (com um extra opcional pra abrir em janela própria no Windows).
 
 ![Interface local do Lastro](docs/assets/lastro-ui.png)
 
@@ -26,17 +26,18 @@ Ou direto pelo terminal:
 uv run lastro run --config examples/lastro.toml --left examples/erp.csv --right examples/extrato.ofx --html-out relatorio.html
 ```
 
-## Usar no navegador (`lastro ui`)
+## Usar a interface local (`lastro ui`)
 
-Se você não quiser montar comandos no terminal, dá para usar a interface local direto no navegador:
+Se você não quiser montar comandos no terminal, dá para usar a interface local. No Windows, você pode baixar direto o `Lastro.exe` na página de Releases ou rodar localmente em janela própria:
 
 ```bash
+uv sync --extra desktop
 uv run lastro ui
-# ou, com o pacote instalado:
-lastro ui
+# ou, para abrir no navegador padrão:
+uv run lastro ui --browser
 ```
 
-O comando sobe um servidor local só em `127.0.0.1` e abre o navegador. Ali você arrasta a planilha e o extrato, vê o resumo dos valores em R$, resolve as ambiguidades clicando na tela e baixa o relatório HTML offline, o CSV, o `decisions.json` com suas escolhas e um `lastro.toml` pronto para reaproveitar depois.
+Sem o extra `desktop` instalado, `uv run lastro ui` sobe o servidor local só em `127.0.0.1` e abre automaticamente no navegador. Na interface você arrasta a planilha e o extrato, vê o resumo dos valores em R$, resolve as ambiguidades clicando na tela e baixa o relatório HTML offline, o CSV, o `decisions.json` com suas escolhas e um `lastro.toml` pronto para reaproveitar depois.
 
 ## Usar no terminal (CLI)
 

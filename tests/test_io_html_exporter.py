@@ -240,6 +240,10 @@ class TestHtmlResultExporter:
         assert "Resultado Parcial" in html_doc
         assert "Resumo Financeiro" in html_doc
         assert "Privacidade ativa" in html_doc
+        assert '<span class="brand-name">Lastro</span>' in html_doc
+        assert "brand-mark" not in html_doc
+        assert "brand-dot" not in html_doc
+        assert "summary-meta" not in html_doc
         assert "match-001" in html_doc
         assert "match-002" in html_doc
         assert "1:1" in html_doc
@@ -1283,23 +1287,27 @@ class TestHtmlResultExporter:
         assert usd_row["confirmed_fee_minor"] == 750
         assert usd_row["unmatched_right_minor"] == 4_500
 
-        # Formatted currency strings rendered in static HTML
+        assert brl_row["unmatched_left_formatted"] == "BRL 323,45"
+        assert brl_row["unmatched_acknowledged_left_formatted"] == "BRL 200,00"
+
+        # Minimalist summary renders primary totals visibly and keeps details in tooltip/table
         for expected in (
             "BRL 1.000,00",
             "BRL 970,00",
             "BRL 27,90",
             "BRL 2,10",
             "BRL 500,00",
-            "BRL 323,45",
             "BRL 80,00",
             "BRL 200,00",
             "USD 250,00",
             "USD 242,50",
             "USD 7,50",
             "USD 45,00",
-            "Reconhecidos manualmente:",
         ):
             assert expected in html_doc
+        assert "summary-meta" not in html_doc
+        assert "Reconhecidos manualmente:" not in html_doc
+        assert 'title="Bruto BRL 1.000,00 · Taxas BRL 27,90 · Residual BRL 2,10"' in html_doc
 
     def test_interactive_review_controls_roundtrip_decisions_json_and_pii_guard(
         self, tmp_path: Path
