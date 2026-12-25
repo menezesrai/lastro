@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,15 +16,26 @@ from lastro.domain.decisions import (
     MatchDecision,
     ReconciliationMetrics,
     ReconciliationResult,
+    UnmatchedReasonCode,
     UnmatchedRecord,
 )
 from lastro.domain.errors import ConfigurationError, InputSecurityError
 from lastro.domain.money import CurrencyCode
 from lastro.domain.records import CanonicalRecord, QuarantineRecord, Side
+from lastro.io._redaction import (
+    _build_record_display_id_map,
+    _clean_engine_version,
+    _clean_identifier,
+    _clean_optional_text,
+    _clean_schema_version,
+    _clean_sha256_metadata,
+    _clean_text,
+    _opposite_side,
+    _resolve_display_id,
+)
 from lastro.io.json_exporter import JsonValue
 from lastro.io.normalizer import default_decimal_places
 from lastro.security.paths import atomic_write_bytes
-from lastro.security.redaction import redact_text
 from lastro.security.sanitization import escape_html_text, safe_json_for_html_script
 
 _CSP_POLICY = (
@@ -143,111 +153,330 @@ def _esc(value: str) -> str:
     )
 
 
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_SCHEMA_VERSION_RE = re.compile(r"^\d{1,4}\.\d{1,4}(?:\.\d{1,4})?$")
-_PEP440_BASE_RE = re.compile(
-    r"^\d{1,4}(?:\.\d{1,4}){1,3}(?:(?:a|b|rc)\d{1,4})?(?:\.post\d{1,4})?(?:\.dev\d{1,4})?$"
-)
-_ENGINE_LOCAL_TOKEN_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
-_LONG_DIGIT_RUN_RE = re.compile(r"\d{8,}")
-_EMBEDDED_PAN_RUN_RE = re.compile(r"\d{15,}")
-_ENGINE_CASE_ID_RE = re.compile(r"^(?:exact|global|review|budget|manual)-([0-9a-f]{16})$")
-_NORMALIZER_RECORD_ID_RE = re.compile(r"^(?:left|right)-([0-9a-f]{20})#[1-9]\d{0,6}$")
-_BENCH_RECORD_ID_RE = re.compile(r"^([0-9a-f]{24})$")
-
-
-def _has_safe_hex_distribution(hex_part: str) -> bool:
-    """Reject pure-digit or PAN-like hex lookalikes disguised as internal digests."""
-    if sum(1 for ch in hex_part if ch in "abcdef") < 2:
-        return False
-    return _EMBEDDED_PAN_RUN_RE.search(hex_part) is None
-
-
-def _is_safe_engine_version(value: str) -> bool:
-    """Return True only for PEP 440 versions with strict technical local segments."""
-    if not value or len(value) > 160 or "@" in value or "/" in value:
-        return False
-    base, sep, local = value.partition("+")
-    if _PEP440_BASE_RE.fullmatch(base) is None:
-        return False
-    if not sep:
-        return True
-    if not local or "+" in local:
-        return False
-    for segment in local.split("."):
-        if not segment:
-            return False
-        if _SHA256_HEX_RE.fullmatch(segment) is not None:
-            if sum(1 for ch in segment if ch in "abcdef") < 2:
-                return False
-            continue
-        if (
-            _ENGINE_LOCAL_TOKEN_RE.fullmatch(segment) is not None
-            and _LONG_DIGIT_RUN_RE.search(segment) is None
-        ):
-            continue
-        return False
-    return True
-
-
-def _is_safe_internal_identifier(value: str) -> bool:
-    """Return True only for exact internal engine/normalizer/benchmark hex formats."""
-    if not value or len(value) > 128 or "@" in value or "/" in value:
-        return False
-    for pattern in (
-        _ENGINE_CASE_ID_RE,
-        _NORMALIZER_RECORD_ID_RE,
-        _BENCH_RECORD_ID_RE,
-        _SHA256_HEX_RE,
-    ):
-        match = pattern.fullmatch(value)
-        if match is not None:
-            hex_part = match.group(1) if match.lastindex else value
-            return _has_safe_hex_distribution(hex_part)
-    return False
-
-
-def _clean_text(value: str, *, redact_pii: bool) -> str:
-    if not redact_pii:
-        return value
-    if not value:
-        return ""
-    return redact_text(value, max_len=max(120, len(value)))
-
-
-def _clean_optional_text(value: str | None, *, redact_pii: bool) -> str | None:
-    if value is None:
-        return None
-    return _clean_text(value, redact_pii=redact_pii)
-
-
-def _clean_sha256_metadata(value: str, *, redact_pii: bool) -> str:
-    if not redact_pii or _SHA256_HEX_RE.fullmatch(value) is not None:
-        return value
-    return _clean_text(value, redact_pii=True)
-
-
-def _clean_schema_version(value: str, *, redact_pii: bool) -> str:
-    if not redact_pii or _SCHEMA_VERSION_RE.fullmatch(value) is not None:
-        return value
-    return _clean_text(value, redact_pii=True)
-
-
-def _clean_engine_version(value: str, *, redact_pii: bool) -> str:
-    if not redact_pii or _is_safe_engine_version(value):
-        return value
-    return _clean_text(value, redact_pii=True)
-
-
-def _clean_identifier(
-    value: str,
+def _id_was_redacted(
+    side: Side,
+    raw_id: str,
     *,
+    id_map: dict[tuple[Side, str], str],
     redact_pii: bool,
-    trusted_record_ids: frozenset[str] = frozenset(),
-) -> str:
-    if not redact_pii or value in trusted_record_ids or _is_safe_internal_identifier(value):
-        return value
-    return _clean_text(value, redact_pii=True)
+    trusted_record_ids: frozenset[str],
+) -> bool:
+    """Return True if redacting `raw_id` changed its value (never exposing the raw ID)."""
+    if not redact_pii:
+        return False
+    display_id = _resolve_display_id(
+        side,
+        raw_id,
+        id_map=id_map,
+        redact_pii=redact_pii,
+        trusted_record_ids=trusted_record_ids,
+    )
+    return display_id != raw_id
+
+
+@dataclass(slots=True)
+class _CurrencyAccumulator:
+    currency: CurrencyCode
+    confirmed_groups: int = 0
+    confirmed_left_minor: int = 0
+    confirmed_right_minor: int = 0
+    confirmed_fee_minor: int = 0
+    confirmed_adjustment_minor: int = 0
+    confirmed_residual_minor: int = 0
+    ambiguous_left_count: int = 0
+    ambiguous_right_count: int = 0
+    ambiguous_left_minor: int = 0
+    ambiguous_right_minor: int = 0
+    ambiguous_complete: bool = True
+    unmatched_left_count: int = 0
+    unmatched_right_count: int = 0
+    unmatched_left_minor: int = 0
+    unmatched_right_minor: int = 0
+    unmatched_acknowledged_count: int = 0
+    unmatched_acknowledged_left_count: int = 0
+    unmatched_acknowledged_right_count: int = 0
+    unmatched_acknowledged_left_minor: int = 0
+    unmatched_acknowledged_right_minor: int = 0
+    unmatched_complete: bool = True
+
+
+def _compute_financial_summary(
+    result: ReconciliationResult,
+    records: Sequence[CanonicalRecord] | None,
+) -> list[dict[str, JsonValue]]:
+    """Compute exact integer per-currency totals across confirmed, ambiguous, and unmatched."""
+    record_index: dict[tuple[Side, str], CanonicalRecord] = {}
+    if records is not None:
+        for rec in records:
+            if not isinstance(rec, CanonicalRecord):
+                raise TypeError(
+                    f"records elements must be CanonicalRecord, got {type(rec).__name__}"
+                )
+            record_index[(rec.side, rec.record_id)] = rec
+
+    by_currency: dict[str, _CurrencyAccumulator] = {}
+
+    def _get(currency: CurrencyCode) -> _CurrencyAccumulator:
+        acc = by_currency.get(currency.code)
+        if acc is None:
+            acc = _CurrencyAccumulator(currency=currency)
+            by_currency[currency.code] = acc
+        return acc
+
+    for dec in result.confirmed:
+        exp = dec.explanation
+        acc = _get(exp.currency)
+        acc.confirmed_groups += 1
+        acc.confirmed_left_minor += exp.left_total_minor
+        acc.confirmed_right_minor += exp.right_total_minor
+        acc.confirmed_fee_minor += exp.fee_minor
+        acc.confirmed_adjustment_minor += exp.adjustment_minor
+        acc.confirmed_residual_minor += exp.residual_minor
+
+    # Collect unique ambiguous record IDs per side to prevent double counting across hypotheses.
+    unique_amb_left: set[str] = set()
+    unique_amb_right: set[str] = set()
+    inferred_amb_amounts: dict[tuple[Side, str], tuple[CurrencyCode, int]] = {}
+    for case in result.ambiguous:
+        unique_amb_left.update(case.left_ids)
+        unique_amb_right.update(case.right_ids)
+        for hyp in case.hypotheses:
+            unique_amb_left.update(hyp.left_ids)
+            unique_amb_right.update(hyp.right_ids)
+            if len(hyp.left_ids) == 1:
+                inferred_amb_amounts.setdefault(
+                    (Side.LEFT, hyp.left_ids[0]),
+                    (hyp.explanation.currency, hyp.explanation.left_total_minor),
+                )
+            if len(hyp.right_ids) == 1:
+                inferred_amb_amounts.setdefault(
+                    (Side.RIGHT, hyp.right_ids[0]),
+                    (hyp.explanation.currency, hyp.explanation.right_total_minor),
+                )
+
+    ambiguous_missing = 0
+    for raw_lid in sorted(unique_amb_left):
+        found_left = record_index.get((Side.LEFT, raw_lid))
+        if found_left is not None:
+            acc = _get(found_left.money.currency)
+            acc.ambiguous_left_count += 1
+            acc.ambiguous_left_minor += found_left.money.amount_minor
+        elif (Side.LEFT, raw_lid) in inferred_amb_amounts:
+            curr, amt = inferred_amb_amounts[(Side.LEFT, raw_lid)]
+            acc = _get(curr)
+            acc.ambiguous_left_count += 1
+            acc.ambiguous_left_minor += amt
+        else:
+            ambiguous_missing += 1
+
+    for raw_rid in sorted(unique_amb_right):
+        found_right = record_index.get((Side.RIGHT, raw_rid))
+        if found_right is not None:
+            acc = _get(found_right.money.currency)
+            acc.ambiguous_right_count += 1
+            acc.ambiguous_right_minor += found_right.money.amount_minor
+        elif (Side.RIGHT, raw_rid) in inferred_amb_amounts:
+            curr, amt = inferred_amb_amounts[(Side.RIGHT, raw_rid)]
+            acc = _get(curr)
+            acc.ambiguous_right_count += 1
+            acc.ambiguous_right_minor += amt
+        else:
+            ambiguous_missing += 1
+
+    seen_unmatched: set[tuple[Side, str]] = set()
+    unmatched_missing = 0
+    for unm in result.unmatched:
+        key = (unm.side, unm.record_id)
+        if key in seen_unmatched:
+            continue
+        seen_unmatched.add(key)
+        is_ack = unm.reason_code is UnmatchedReasonCode.MANUAL_ACKNOWLEDGED
+        found_unm = record_index.get(key)
+        if found_unm is None:
+            unmatched_missing += 1
+            continue
+        acc = _get(found_unm.money.currency)
+        if unm.side is Side.LEFT:
+            acc.unmatched_left_count += 1
+            acc.unmatched_left_minor += found_unm.money.amount_minor
+            if is_ack:
+                acc.unmatched_acknowledged_count += 1
+                acc.unmatched_acknowledged_left_count += 1
+                acc.unmatched_acknowledged_left_minor += found_unm.money.amount_minor
+        else:
+            acc.unmatched_right_count += 1
+            acc.unmatched_right_minor += found_unm.money.amount_minor
+            if is_ack:
+                acc.unmatched_acknowledged_count += 1
+                acc.unmatched_acknowledged_right_count += 1
+                acc.unmatched_acknowledged_right_minor += found_unm.money.amount_minor
+
+    summary_rows: list[dict[str, JsonValue]] = []
+    for code in sorted(by_currency):
+        acc = by_currency[code]
+        curr = acc.currency
+        amb_complete = ambiguous_missing == 0
+        unm_complete = unmatched_missing == 0
+        summary_rows.append(
+            {
+                "ambiguous_complete": amb_complete,
+                "ambiguous_left_count": acc.ambiguous_left_count,
+                "ambiguous_left_formatted": format_minor_currency(
+                    acc.ambiguous_left_minor, curr
+                ),
+                "ambiguous_left_minor": acc.ambiguous_left_minor,
+                "ambiguous_right_count": acc.ambiguous_right_count,
+                "ambiguous_right_formatted": format_minor_currency(
+                    acc.ambiguous_right_minor, curr
+                ),
+                "ambiguous_right_minor": acc.ambiguous_right_minor,
+                "confirmed_adjustment_formatted": format_minor_currency(
+                    acc.confirmed_adjustment_minor, curr
+                ),
+                "confirmed_adjustment_minor": acc.confirmed_adjustment_minor,
+                "confirmed_fee_formatted": format_minor_currency(
+                    acc.confirmed_fee_minor, curr
+                ),
+                "confirmed_fee_minor": acc.confirmed_fee_minor,
+                "confirmed_groups": acc.confirmed_groups,
+                "confirmed_left_formatted": format_minor_currency(
+                    acc.confirmed_left_minor, curr
+                ),
+                "confirmed_left_minor": acc.confirmed_left_minor,
+                "confirmed_residual_formatted": format_minor_currency(
+                    acc.confirmed_residual_minor, curr
+                ),
+                "confirmed_residual_minor": acc.confirmed_residual_minor,
+                "confirmed_right_formatted": format_minor_currency(
+                    acc.confirmed_right_minor, curr
+                ),
+                "confirmed_right_minor": acc.confirmed_right_minor,
+                "currency": code,
+                "unmatched_acknowledged_count": acc.unmatched_acknowledged_count,
+                "unmatched_acknowledged_left_count": acc.unmatched_acknowledged_left_count,
+                "unmatched_acknowledged_left_formatted": format_minor_currency(
+                    acc.unmatched_acknowledged_left_minor, curr
+                ),
+                "unmatched_acknowledged_left_minor": acc.unmatched_acknowledged_left_minor,
+                "unmatched_acknowledged_right_count": acc.unmatched_acknowledged_right_count,
+                "unmatched_acknowledged_right_formatted": format_minor_currency(
+                    acc.unmatched_acknowledged_right_minor, curr
+                ),
+                "unmatched_acknowledged_right_minor": acc.unmatched_acknowledged_right_minor,
+                "unmatched_complete": unm_complete,
+                "unmatched_left_count": acc.unmatched_left_count,
+                "unmatched_left_formatted": format_minor_currency(
+                    acc.unmatched_left_minor, curr
+                ),
+                "unmatched_left_minor": acc.unmatched_left_minor,
+                "unmatched_right_count": acc.unmatched_right_count,
+                "unmatched_right_formatted": format_minor_currency(
+                    acc.unmatched_right_minor, curr
+                ),
+                "unmatched_right_minor": acc.unmatched_right_minor,
+            }
+        )
+    return summary_rows
+
+
+def _render_financial_summary_html(summary_rows: Sequence[dict[str, JsonValue]]) -> str:
+    """Render the static per-currency Financial Summary section below the count cards."""
+    if not summary_rows:
+        return ""
+    blocks: list[str] = []
+    for row in summary_rows:
+        curr = _esc(str(row["currency"]))
+        c_groups = row["confirmed_groups"]
+        c_left = _esc(str(row["confirmed_left_formatted"]))
+        c_right = _esc(str(row["confirmed_right_formatted"]))
+        c_fee = _esc(str(row["confirmed_fee_formatted"]))
+        c_res = _esc(str(row["confirmed_residual_formatted"]))
+        c_adj_minor = row["confirmed_adjustment_minor"]
+        adj_extra = (
+            f' · Ajuste <span class="mono">{_esc(str(row["confirmed_adjustment_formatted"]))}'
+            "</span>"
+            if isinstance(c_adj_minor, int) and c_adj_minor != 0
+            else ""
+        )
+
+        amb_complete = bool(row["ambiguous_complete"])
+        amb_l_cnt = row["ambiguous_left_count"]
+        amb_r_cnt = row["ambiguous_right_count"]
+        if amb_complete or (
+            isinstance(amb_l_cnt, int)
+            and isinstance(amb_r_cnt, int)
+            and (amb_l_cnt > 0 or amb_r_cnt > 0)
+        ):
+            a_left = _esc(str(row["ambiguous_left_formatted"]))
+            a_right = _esc(str(row["ambiguous_right_formatted"]))
+            amb_note = "" if amb_complete else ' <span class="muted">(parcial)</span>'
+            amb_body = (
+                f'<div class="fin-line">Esquerda: <span class="mono strong">{a_left}</span></div>'
+                f'<div class="fin-line">Direita: <span class="mono strong">{a_right}</span>'
+                f"{amb_note}</div>"
+            )
+        else:
+            amb_body = '<div class="fin-line muted">Valores indisponíveis sem registros</div>'
+
+        unm_complete = bool(row["unmatched_complete"])
+        unm_l_cnt = row["unmatched_left_count"]
+        unm_r_cnt = row["unmatched_right_count"]
+        ack_cnt = row["unmatched_acknowledged_count"]
+        if unm_complete or (
+            isinstance(unm_l_cnt, int)
+            and isinstance(unm_r_cnt, int)
+            and (unm_l_cnt > 0 or unm_r_cnt > 0)
+        ):
+            u_left = _esc(str(row["unmatched_left_formatted"]))
+            u_right = _esc(str(row["unmatched_right_formatted"]))
+            ack_html = ""
+            if isinstance(ack_cnt, int) and ack_cnt > 0:
+                ack_l = _esc(str(row["unmatched_acknowledged_left_formatted"]))
+                ack_r = _esc(str(row["unmatched_acknowledged_right_formatted"]))
+                ack_html = (
+                    f'<div class="fin-sub">Reconhecidos manualmente: '
+                    f'<span class="strong">{ack_cnt}</span> '
+                    f'(E <span class="mono">{ack_l}</span> · '
+                    f'D <span class="mono">{ack_r}</span>)</div>'
+                )
+            unm_body = (
+                f'<div class="fin-line">Esquerda: <span class="mono strong">{u_left}</span></div>'
+                f'<div class="fin-line">Direita: <span class="mono strong">{u_right}</span></div>'
+                f"{ack_html}"
+            )
+        else:
+            unm_body = '<div class="fin-line muted">Valores indisponíveis sem registros</div>'
+
+        blocks.append(
+            '<div class="fin-currency-block">'
+            f'<div class="fin-currency-head"><span class="badge badge-neutral mono">{curr}</span>'
+            f'<span class="muted">{c_groups} grupo(s) confirmado(s)</span></div>'
+            '<div class="fin-grid">'
+            '<div class="fin-card is-confirmed">'
+            '<div class="kpi-label">Confirmados</div>'
+            f'<div class="fin-line">Esquerda: <span class="mono strong">{c_left}</span></div>'
+            f'<div class="fin-line">Direita: <span class="mono strong">{c_right}</span></div>'
+            f'<div class="fin-sub">Taxas: <span class="mono">{c_fee}</span>'
+            f' · Residual: <span class="mono">{c_res}</span>{adj_extra}</div>'
+            "</div>"
+            '<div class="fin-card is-ambiguous">'
+            '<div class="kpi-label">Em revisão (registros únicos)</div>'
+            f"{amb_body}"
+            "</div>"
+            '<div class="fin-card is-unmatched">'
+            '<div class="kpi-label">Sem vínculo (órfãos)</div>'
+            f"{unm_body}"
+            "</div>"
+            "</div>"
+            "</div>"
+        )
+
+    return (
+        '<section class="financial-summary" aria-label="Resumo Financeiro">\n'
+        '<h2 class="summary-panel-title">Resumo Financeiro</h2>\n'
+        f'{"".join(blocks)}\n'
+        "</section>\n"
+    )
 
 
 def _serialize_explanation(
@@ -271,89 +500,6 @@ def _serialize_explanation(
         "right_total_formatted": format_minor_currency(explanation.right_total_minor, currency),
         "right_total_minor": explanation.right_total_minor,
     }
-
-
-def _opposite_side(side: Side) -> Side:
-    return Side.RIGHT if side is Side.LEFT else Side.LEFT
-
-
-def _build_record_display_id_map(
-    result: ReconciliationResult,
-    records: Sequence[CanonicalRecord] | None,
-    *,
-    redact_pii: bool,
-    trusted_record_ids: frozenset[str],
-) -> dict[tuple[Side, str], str]:
-    """Map every `(side, raw_record_id)` to a deterministic, collision-free safe display ID."""
-    ids_by_side: dict[Side, set[str]] = {Side.LEFT: set(), Side.RIGHT: set()}
-
-    for dec in result.confirmed:
-        ids_by_side[Side.LEFT].update(dec.left_ids)
-        ids_by_side[Side.RIGHT].update(dec.right_ids)
-    for case in result.ambiguous:
-        ids_by_side[Side.LEFT].update(case.left_ids)
-        ids_by_side[Side.RIGHT].update(case.right_ids)
-        for hyp in case.hypotheses:
-            ids_by_side[Side.LEFT].update(hyp.left_ids)
-            ids_by_side[Side.RIGHT].update(hyp.right_ids)
-    for unm in result.unmatched:
-        ids_by_side[unm.side].add(unm.record_id)
-        if unm.nearest_candidate_id is not None:
-            ids_by_side[_opposite_side(unm.side)].add(unm.nearest_candidate_id)
-    if records is not None:
-        for rec in records:
-            if not isinstance(rec, CanonicalRecord):
-                raise TypeError(
-                    f"records elements must be CanonicalRecord, got {type(rec).__name__}"
-                )
-            ids_by_side[rec.side].add(rec.record_id)
-
-    resolved_map: dict[tuple[Side, str], str] = {}
-    for side in (Side.LEFT, Side.RIGHT):
-        grouped: dict[str, list[str]] = {}
-        for raw_id in sorted(ids_by_side[side]):
-            base_id = _clean_identifier(
-                raw_id,
-                redact_pii=redact_pii,
-                trusted_record_ids=trusted_record_ids,
-            )
-            grouped.setdefault(base_id, []).append(raw_id)
-
-        used_ids: set[str] = {
-            base_id for base_id, raw_list in grouped.items() if len(raw_list) == 1
-        }
-        for base_id in sorted(grouped):
-            raw_list = grouped[base_id]
-            if len(raw_list) == 1:
-                resolved_map[(side, raw_list[0])] = base_id
-                continue
-            counter = 1
-            for raw_id in raw_list:
-                candidate = f"{base_id} #{counter}"
-                while candidate in used_ids:
-                    counter += 1
-                    candidate = f"{base_id} #{counter}"
-                used_ids.add(candidate)
-                resolved_map[(side, raw_id)] = candidate
-                counter += 1
-
-    return resolved_map
-
-
-def _resolve_display_id(
-    side: Side,
-    raw_id: str,
-    *,
-    id_map: dict[tuple[Side, str], str],
-    redact_pii: bool,
-    trusted_record_ids: frozenset[str],
-) -> str:
-    mapped = id_map.get((side, raw_id))
-    if mapped is not None:
-        return mapped
-    return _clean_identifier(
-        raw_id, redact_pii=redact_pii, trusted_record_ids=trusted_record_ids
-    )
 
 
 def _serialize_hypothesis(
@@ -386,12 +532,38 @@ def _serialize_hypothesis(
         )
         for item in hypothesis.right_ids
     ]
+    raw_fee_name = hypothesis.explanation.fee_rule_name
+    clean_fee_name = _clean_optional_text(raw_fee_name, redact_pii=redact_pii)
+    has_redacted = (
+        (raw_fee_name is not None and clean_fee_name != raw_fee_name)
+        or any(
+            _id_was_redacted(
+                Side.LEFT,
+                item,
+                id_map=id_map,
+                redact_pii=redact_pii,
+                trusted_record_ids=trusted_record_ids,
+            )
+            for item in hypothesis.left_ids
+        )
+        or any(
+            _id_was_redacted(
+                Side.RIGHT,
+                item,
+                id_map=id_map,
+                redact_pii=redact_pii,
+                trusted_record_ids=trusted_record_ids,
+            )
+            for item in hypothesis.right_ids
+        )
+    )
     return {
         "cardinality": hypothesis.cardinality.value,
         "cardinality_label": _CARDINALITY_LABELS[hypothesis.cardinality],
         "cost_units": hypothesis.cost_units,
         "evidence": evidence,
         "explanation": _serialize_explanation(hypothesis.explanation, redact_pii=redact_pii),
+        "has_redacted_ids": has_redacted,
         "left_ids": left_ids,
         "right_ids": right_ids,
         "rule_name": _clean_text(hypothesis.rule_name, redact_pii=redact_pii),
@@ -510,6 +682,13 @@ def _serialize_unmatched(
         )
     return {
         "detail": _clean_text(record.detail, redact_pii=redact_pii),
+        "has_redacted_ids": _id_was_redacted(
+            record.side,
+            record.record_id,
+            id_map=id_map,
+            redact_pii=redact_pii,
+            trusted_record_ids=trusted_record_ids,
+        ),
         "nearest_candidate_id": nearest_clean,
         "reason_code": record.reason_code.value,
         "record_id": _resolve_display_id(
@@ -797,16 +976,47 @@ def _render_static_fallback_sections(
                     redact_pii=redact_pii,
                     trusted_record_ids=trusted_record_ids,
                 )
+                h_redacted = any(
+                    _id_was_redacted(
+                        Side.LEFT,
+                        item,
+                        id_map=id_map,
+                        redact_pii=redact_pii,
+                        trusted_record_ids=trusted_record_ids,
+                    )
+                    for item in hyp.left_ids
+                ) or any(
+                    _id_was_redacted(
+                        Side.RIGHT,
+                        item,
+                        id_map=id_map,
+                        redact_pii=redact_pii,
+                        trusted_record_ids=trusted_record_ids,
+                    )
+                    for item in hyp.right_ids
+                )
+                redacted_badge = (
+                    '<span class="badge badge-ambiguous">ID mascarado</span>'
+                    if h_redacted
+                    else ""
+                )
                 hyp_rows.append(
                     '<div class="hyp-item">'
                     f'<div class="hyp-head"><span class="strong">Hipótese {idx}</span>'
                     f'<span class="badge badge-neutral">{h_card}</span>'
                     f'<span class="badge badge-neutral">{h_rule}</span>'
-                    f'<span class="badge badge-neutral">custo {hyp.cost_units}</span></div>'
+                    f'<span class="badge badge-neutral">custo {hyp.cost_units}</span>'
+                    f"{redacted_badge}</div>"
                     f'<div class="equation mono">{h_eq}</div>'
                     '<div class="sides-grid hyp-sides">'
                     f'<div><span class="field-label">Esquerda</span>{h_left_html}</div>'
                     f'<div><span class="field-label">Direita</span>{h_right_html}</div>'
+                    "</div>"
+                    '<div class="hyp-actions">'
+                    '<button type="button" class="btn-select-hyp" aria-pressed="false">'
+                    "Escolher esta hipótese</button>"
+                    '<input type="text" class="reason-input" '
+                    'placeholder="Motivo (opcional)" aria-label="Motivo (opcional)">'
                     "</div>"
                     "</div>"
                 )
@@ -875,6 +1085,14 @@ def _render_static_fallback_sections(
                 else "—"
             )
             detail = _esc(_clean_text(rec.detail, redact_pii=redact_pii)) if rec.detail else "—"
+            action_cell = (
+                '<span class="badge badge-confirmed">Reconhecido</span>'
+                if rec.reason_code is UnmatchedReasonCode.MANUAL_ACKNOWLEDGED
+                else (
+                    '<button type="button" class="btn-ack" aria-pressed="false">'
+                    "Reconhecer</button>"
+                )
+            )
             if has_unmatched_enrichment:
                 info = enrichment.get(f"{rec.side.value}:{did}")
                 bdate = _esc(str(info.get("booking_date"))) if info else "—"
@@ -897,6 +1115,7 @@ def _render_static_fallback_sections(
                     f'<td class="mono">{reason_code}</td>'
                     f'<td class="mono">{nearest}</td>'
                     f"<td>{detail}</td>"
+                    f"<td>{action_cell}</td>"
                     "</tr>"
                 )
             else:
@@ -907,6 +1126,7 @@ def _render_static_fallback_sections(
                     f'<td class="mono">{reason_code}</td>'
                     f'<td class="mono">{nearest}</td>'
                     f"<td>{detail}</td>"
+                    f"<td>{action_cell}</td>"
                     "</tr>"
                 )
         extra_headers = (
@@ -919,7 +1139,7 @@ def _render_static_fallback_sections(
             f'<h2 class="section-title">Sem vínculo ({len(unmatched)})</h2>'
             '<div class="table-wrap"><table class="data-table"><thead><tr>'
             f"<th>Registro</th><th>Lado</th>{extra_headers}<th>Motivo</th>"
-            "<th>Candidato mais próximo</th><th>Detalhe</th>"
+            "<th>Candidato mais próximo</th><th>Detalhe</th><th>Revisão</th>"
             f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             "</section>"
         )
@@ -1114,6 +1334,175 @@ h1 {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   margin-top: 2px;
+}
+.financial-summary {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px 18px;
+  margin-bottom: 24px;
+}
+.fin-currency-block + .fin-currency-block {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.fin-currency-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.fin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+.fin-card {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+.fin-card.is-confirmed {
+  background: var(--confirmed-bg);
+  border-color: var(--confirmed-border);
+}
+.fin-card.is-ambiguous {
+  background: var(--ambiguous-bg);
+  border-color: var(--ambiguous-border);
+}
+.fin-card.is-unmatched {
+  background: var(--unmatched-bg);
+  border-color: var(--unmatched-border);
+}
+.fin-line {
+  font-size: 13px;
+  margin-top: 2px;
+}
+.fin-sub {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 5px;
+}
+.review-bar {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin-bottom: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.review-bar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.review-count {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.review-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.review-input,
+.reason-input {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--ink);
+  background: var(--surface);
+}
+.review-input:focus,
+.reason-input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.review-input {
+  min-width: 190px;
+}
+.reason-input {
+  min-width: 180px;
+  flex: 1 1 180px;
+}
+.btn-primary,
+.btn-secondary,
+.btn-select-hyp,
+.btn-ack {
+  appearance: none;
+  border-radius: 7px;
+  padding: 7px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  border: 1px solid var(--border);
+}
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+.btn-primary:disabled,
+.btn-secondary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.btn-secondary {
+  background: var(--surface-subtle);
+  color: var(--ink);
+}
+.btn-select-hyp,
+.btn-ack {
+  background: var(--surface);
+  color: var(--ink);
+}
+.btn-select-hyp:hover,
+.btn-ack:hover {
+  border-color: var(--accent);
+}
+.btn-select-hyp.is-selected,
+.btn-ack.is-selected {
+  background: var(--confirmed-ink);
+  border-color: var(--confirmed-ink);
+  color: #ffffff;
+}
+.hyp-item.is-selected {
+  background: var(--confirmed-bg);
+  border-color: var(--confirmed-ink);
+}
+.hyp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.ack-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 150px;
+}
+.review-warning {
+  background: var(--ambiguous-bg);
+  border: 1px solid var(--ambiguous-border);
+  color: var(--ambiguous-ink);
+  border-radius: 7px;
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 600;
 }
 .toolbar {
   display: flex;
@@ -1453,6 +1842,11 @@ _JS = """
   var root = document.getElementById("lastro-items");
   var tabButtons = document.querySelectorAll("[data-tab]");
   var searchInput = document.getElementById("lastro-search");
+  var reviewCountNode = document.getElementById("lastro-review-count");
+  var reviewerInput = document.getElementById("lastro-reviewer");
+  var reviewWarningNode = document.getElementById("lastro-review-warning");
+  var clearBtn = document.getElementById("lastro-review-clear");
+  var downloadBtn = document.getElementById("lastro-download-decisions");
   if (!dataNode || !root) {
     return;
   }
@@ -1460,6 +1854,11 @@ _JS = """
   var recordsMap = report.records || {};
   var privacyMode = Boolean(report.privacy_mode);
   var state = { tab: "all", query: "" };
+  var selectedConfirms = {};
+  var selectedAcks = {};
+  var hypReasons = {};
+  var ackReasons = {};
+  var openDetails = {};
 
   function el(tag, className, text) {
     var node = document.createElement(tag);
@@ -1485,6 +1884,208 @@ _JS = """
 
   function oppositeSide(side) {
     return side === "LEFT" ? "RIGHT" : "LEFT";
+  }
+
+  function arraySharesItem(listA, listB) {
+    var i, j;
+    for (i = 0; i < listA.length; i += 1) {
+      for (j = 0; j < listB.length; j += 1) {
+        if (listA[i] === listB[j]) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function hypKey(caseId, hypIdx) {
+    return String(caseId) + "::" + String(hypIdx);
+  }
+
+  function ackKey(side, recordId) {
+    return String(side) + ":" + String(recordId);
+  }
+
+  function toggleHypothesisSelection(caseId, hypIdx, hyp) {
+    var key = hypKey(caseId, hypIdx);
+    if (selectedConfirms[key]) {
+      delete selectedConfirms[key];
+      updateReviewBar();
+      render();
+      return;
+    }
+    var leftIds = (hyp.left_ids || []).slice();
+    var rightIds = (hyp.right_ids || []).slice();
+    Object.keys(selectedConfirms).forEach(function (otherKey) {
+      var other = selectedConfirms[otherKey];
+      if (
+        arraySharesItem(leftIds, other.left_ids) ||
+        arraySharesItem(rightIds, other.right_ids)
+      ) {
+        delete selectedConfirms[otherKey];
+      }
+    });
+    leftIds.forEach(function (lid) {
+      delete selectedAcks[ackKey("LEFT", lid)];
+    });
+    rightIds.forEach(function (rid) {
+      delete selectedAcks[ackKey("RIGHT", rid)];
+    });
+    var exp = hyp.explanation || {};
+    selectedConfirms[key] = {
+      caseId: caseId,
+      hypIdx: hypIdx,
+      left_ids: leftIds,
+      right_ids: rightIds,
+      fee_rule_name: exp.fee_rule_name || null,
+      has_redacted_ids: Boolean(hyp.has_redacted_ids)
+    };
+    openDetails[caseId] = true;
+    updateReviewBar();
+    render();
+  }
+
+  function toggleAckSelection(item) {
+    var key = ackKey(item.side, item.record_id);
+    if (selectedAcks[key]) {
+      delete selectedAcks[key];
+      updateReviewBar();
+      render();
+      return;
+    }
+    Object.keys(selectedConfirms).forEach(function (cKey) {
+      var other = selectedConfirms[cKey];
+      if (item.side === "LEFT" && other.left_ids.indexOf(item.record_id) !== -1) {
+        delete selectedConfirms[cKey];
+      } else if (item.side === "RIGHT" && other.right_ids.indexOf(item.record_id) !== -1) {
+        delete selectedConfirms[cKey];
+      }
+    });
+    selectedAcks[key] = {
+      side: item.side,
+      record_id: item.record_id,
+      has_redacted_ids: Boolean(item.has_redacted_ids)
+    };
+    updateReviewBar();
+    render();
+  }
+
+  function buildDecisionsPayload() {
+    var reviewer = reviewerInput ? String(reviewerInput.value || "").trim() : "";
+    var confirmList = [];
+    Object.keys(selectedConfirms)
+      .sort()
+      .forEach(function (key) {
+        var item = selectedConfirms[key];
+        var entry = {
+          left_ids: item.left_ids.slice(),
+          right_ids: item.right_ids.slice()
+        };
+        if (item.fee_rule_name) {
+          entry.fee_rule_name = item.fee_rule_name;
+        }
+        var reasonText = String(hypReasons[key] || "").trim();
+        if (reasonText) {
+          entry.reason = reasonText;
+        }
+        if (reviewer) {
+          entry.reviewer = reviewer;
+        }
+        confirmList.push(entry);
+      });
+
+    var ackList = [];
+    Object.keys(selectedAcks)
+      .sort()
+      .forEach(function (key) {
+        var item = selectedAcks[key];
+        var entry = {
+          side: item.side,
+          record_id: item.record_id
+        };
+        var reasonText = String(ackReasons[key] || "").trim();
+        if (reasonText) {
+          entry.reason = reasonText;
+        }
+        if (reviewer) {
+          entry.reviewer = reviewer;
+        }
+        ackList.push(entry);
+      });
+
+    return {
+      schema_version: "1.0",
+      confirm: confirmList,
+      acknowledge_unmatched: ackList
+    };
+  }
+
+  function updateReviewBar() {
+    var confirmKeys = Object.keys(selectedConfirms);
+    var ackKeys = Object.keys(selectedAcks);
+    var confirmCount = confirmKeys.length;
+    var ackCount = ackKeys.length;
+    var totalCount = confirmCount + ackCount;
+    var redactedCount = 0;
+    confirmKeys.forEach(function (key) {
+      if (selectedConfirms[key].has_redacted_ids) {
+        redactedCount += 1;
+      }
+    });
+    ackKeys.forEach(function (key) {
+      if (selectedAcks[key].has_redacted_ids) {
+        redactedCount += 1;
+      }
+    });
+
+    if (reviewCountNode) {
+      reviewCountNode.textContent =
+        totalCount +
+        " decisões selecionadas: " +
+        confirmCount +
+        " confirmações, " +
+        ackCount +
+        " reconhecimentos";
+    }
+    if (clearBtn) {
+      clearBtn.disabled = totalCount === 0;
+    }
+    if (reviewWarningNode) {
+      if (redactedCount > 0) {
+        reviewWarningNode.textContent =
+          "Atenção: " +
+          redactedCount +
+          " seleção(ões) contém(êm) IDs mascarados pelo modo de privacidade. " +
+          "Para gerar decisions.json válido com esses registros, exporte localmente com " +
+          "--no-redact-html.";
+        reviewWarningNode.hidden = false;
+      } else {
+        reviewWarningNode.textContent = "";
+        reviewWarningNode.hidden = true;
+      }
+    }
+    if (downloadBtn) {
+      downloadBtn.disabled = totalCount === 0 || redactedCount > 0;
+    }
+  }
+
+  function downloadDecisionsJson() {
+    var payload = buildDecisionsPayload();
+    if (!payload.confirm.length && !payload.acknowledge_unmatched.length) {
+      return;
+    }
+    var jsonText = JSON.stringify(payload, null, 2) + "\\n";
+    var blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement("a");
+    link.href = url;
+    link.download = "decisions.json";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 1000);
   }
 
   function recordSearchParts(side, ids) {
@@ -1669,15 +2270,26 @@ _JS = """
       var hyps = item.hypotheses || [];
       if (hyps.length) {
         var details = el("details", "hyp-details");
+        if (openDetails[item.case_id]) {
+          details.open = true;
+        }
+        details.addEventListener("toggle", function () {
+          openDetails[item.case_id] = details.open;
+        });
         details.appendChild(el("summary", "", "Hipóteses concorrentes (" + hyps.length + ")"));
         var hList = el("div", "hyp-list");
         hyps.forEach(function (hyp, idx) {
-          var hCard = el("div", "hyp-item");
+          var key = hypKey(item.case_id, idx);
+          var isSelected = Boolean(selectedConfirms[key]);
+          var hCard = el("div", isSelected ? "hyp-item is-selected" : "hyp-item");
           var hHead = el("div", "hyp-head");
           hHead.appendChild(el("span", "strong", "Hipótese " + (idx + 1)));
           hHead.appendChild(el("span", "badge badge-neutral", hyp.cardinality_label));
           hHead.appendChild(el("span", "badge badge-neutral", hyp.rule_name));
           hHead.appendChild(el("span", "badge badge-neutral", "custo " + hyp.cost_units));
+          if (hyp.has_redacted_ids) {
+            hHead.appendChild(el("span", "badge badge-ambiguous", "ID mascarado"));
+          }
           hCard.appendChild(hHead);
           var exp = hyp.explanation || {};
           hCard.appendChild(el("div", "equation mono", exp.equation || ""));
@@ -1691,6 +2303,31 @@ _JS = """
           hSides.appendChild(hLeft);
           hSides.appendChild(hRight);
           hCard.appendChild(hSides);
+
+          var actions = el("div", "hyp-actions");
+          var chooseBtn = el(
+            "button",
+            isSelected ? "btn-select-hyp is-selected" : "btn-select-hyp",
+            isSelected ? "Selecionada ✓" : "Escolher esta hipótese"
+          );
+          chooseBtn.type = "button";
+          chooseBtn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+          chooseBtn.addEventListener("click", function () {
+            toggleHypothesisSelection(item.case_id, idx, hyp);
+          });
+          actions.appendChild(chooseBtn);
+
+          var reasonInput = el("input", "reason-input");
+          reasonInput.type = "text";
+          reasonInput.placeholder = "Motivo (opcional)";
+          reasonInput.setAttribute("aria-label", "Motivo (opcional)");
+          reasonInput.value = hypReasons[key] || "";
+          reasonInput.addEventListener("input", function () {
+            hypReasons[key] = reasonInput.value || "";
+          });
+          actions.appendChild(reasonInput);
+          hCard.appendChild(actions);
+
           hList.appendChild(hCard);
         });
         details.appendChild(hList);
@@ -1742,11 +2379,21 @@ _JS = """
           "Descrição",
           "Motivo",
           "Candidato mais próximo",
-          "Detalhe"
+          "Detalhe",
+          "Revisão"
         ]
       : hasEnrichment
-        ? ["Registro", "Lado", "Data", "Valor", "Motivo", "Candidato mais próximo", "Detalhe"]
-        : ["Registro", "Lado", "Motivo", "Candidato mais próximo", "Detalhe"];
+        ? [
+            "Registro",
+            "Lado",
+            "Data",
+            "Valor",
+            "Motivo",
+            "Candidato mais próximo",
+            "Detalhe",
+            "Revisão"
+          ]
+        : ["Registro", "Lado", "Motivo", "Candidato mais próximo", "Detalhe", "Revisão"];
     headers.forEach(function (label) {
       hRow.appendChild(el("th", "", label));
     });
@@ -1791,6 +2438,43 @@ _JS = """
       }
       tr.appendChild(nearTd);
       tr.appendChild(el("td", "", item.detail || "—"));
+
+      var revTd = el("td", "");
+      if (item.reason_code === "MANUAL_ACKNOWLEDGED") {
+        revTd.appendChild(el("span", "badge badge-confirmed", "Reconhecido"));
+      } else {
+        var aKey = ackKey(item.side, item.record_id);
+        var isAcked = Boolean(selectedAcks[aKey]);
+        var ackWrap = el("div", "ack-cell");
+        var ackBtn = el(
+          "button",
+          isAcked ? "btn-ack is-selected" : "btn-ack",
+          isAcked ? "Reconhecido ✓" : "Reconhecer"
+        );
+        ackBtn.type = "button";
+        ackBtn.setAttribute("aria-pressed", isAcked ? "true" : "false");
+        ackBtn.addEventListener("click", function () {
+          toggleAckSelection(item);
+        });
+        ackWrap.appendChild(ackBtn);
+        if (isAcked) {
+          var ackReason = el("input", "reason-input");
+          ackReason.type = "text";
+          ackReason.placeholder = "Motivo (opcional)";
+          ackReason.setAttribute("aria-label", "Motivo (opcional)");
+          ackReason.value = ackReasons[aKey] || "";
+          ackReason.addEventListener("input", function () {
+            ackReasons[aKey] = ackReason.value || "";
+          });
+          ackWrap.appendChild(ackReason);
+        }
+        if (item.has_redacted_ids) {
+          ackWrap.appendChild(el("span", "muted", "ID mascarado"));
+        }
+        revTd.appendChild(ackWrap);
+      }
+      tr.appendChild(revTd);
+
       tbody.appendChild(tr);
     });
     table.appendChild(tbody);
@@ -1889,6 +2573,22 @@ _JS = """
     });
   }
 
+  if (clearBtn) {
+    clearBtn.addEventListener("click", function () {
+      selectedConfirms = {};
+      selectedAcks = {};
+      updateReviewBar();
+      render();
+    });
+  }
+
+  if (downloadBtn) {
+    downloadBtn.addEventListener("click", function () {
+      downloadDecisionsJson();
+    });
+  }
+
+  updateReviewBar();
   render();
 })();
 """.strip()
@@ -1984,10 +2684,32 @@ class HtmlResultExporter:
             key: value for key, value in enrichment.items()
         }
 
+        financial_summary: list[JsonValue] = list(
+            _compute_financial_summary(result, records)
+        )
+        any_redacted_ids = False
+        for amb_entry in ambiguous_list:
+            if isinstance(amb_entry, dict):
+                hyps_val = amb_entry.get("hypotheses")
+                if isinstance(hyps_val, list) and any(
+                    isinstance(h, dict) and bool(h.get("has_redacted_ids")) for h in hyps_val
+                ):
+                    any_redacted_ids = True
+                    break
+        if not any_redacted_ids:
+            any_redacted_ids = any(
+                isinstance(u, dict)
+                and bool(u.get("has_redacted_ids"))
+                and u.get("reason_code") != UnmatchedReasonCode.MANUAL_ACKNOWLEDGED.value
+                for u in unmatched_list
+            )
+
         return {
             "ambiguous": ambiguous_list,
             "audit": _serialize_audit(result.audit, redact_pii=redact),
             "confirmed": confirmed_list,
+            "financial_summary": financial_summary,
+            "has_redacted_ids": any_redacted_ids,
             "metrics": _serialize_metrics(result.metrics),
             "partial_result": len(result.quarantined) > 0,
             "privacy_mode": redact,
@@ -2087,6 +2809,31 @@ class HtmlResultExporter:
             trusted_record_ids=trusted_ids,
         )
 
+        financial_summary_rows = _compute_financial_summary(result, records)
+        financial_summary_html = _render_financial_summary_html(financial_summary_rows)
+
+        review_bar_html = ""
+        if sorted_ambiguous or sorted_unmatched:
+            review_bar_html = (
+                '<section id="lastro-review-bar" class="review-bar" '
+                'aria-label="Revisão interativa">\n'
+                '<div class="review-bar-row">\n'
+                '<span id="lastro-review-count" class="review-count" aria-live="polite">'
+                "0 decisões selecionadas: 0 confirmações, 0 reconhecimentos</span>\n"
+                '<div class="review-controls">\n'
+                '<input id="lastro-reviewer" class="review-input" type="text" '
+                'placeholder="Revisor (opcional)" aria-label="Revisor (opcional)">\n'
+                '<button type="button" id="lastro-review-clear" class="btn-secondary" '
+                "disabled>Limpar seleções</button>\n"
+                '<button type="button" id="lastro-download-decisions" class="btn-primary" '
+                "disabled>Baixar decisions.json</button>\n"
+                "</div>\n"
+                "</div>\n"
+                '<div id="lastro-review-warning" class="review-warning" '
+                'role="alert" hidden></div>\n'
+                "</section>\n"
+            )
+
         esc_engine = _esc(_clean_engine_version(audit.engine_version, redact_pii=redact))
         esc_schema = _esc(_clean_schema_version(audit.schema_version, redact_pii=redact))
         esc_cfg_fp = _esc(_clean_sha256_metadata(audit.config_fingerprint, redact_pii=redact))
@@ -2178,6 +2925,7 @@ class HtmlResultExporter:
             "</div>\n"
             "</div>\n"
             "</section>\n"
+            f"{financial_summary_html}"
             '<section class="toolbar" aria-label="Filtros do relatório">\n'
             '<div class="tabs" role="tablist">\n'
             f'<button type="button" class="tab-btn is-active" role="tab" aria-selected="true" '
@@ -2197,6 +2945,7 @@ class HtmlResultExporter:
             'aria-label="Filtrar itens do relatório">\n'
             "</div>\n"
             "</section>\n"
+            f"{review_bar_html}"
             f'<div id="lastro-items">{fallback_html}</div>\n'
             '<details class="audit-details">\n'
             "<summary>Auditoria e Reprodutibilidade</summary>\n"

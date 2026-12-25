@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!--LASTRO_SESSION_META-->
+  <title>Lastro — Conciliação financeira local</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="container header-inner">
+      <div class="brand-block">
+        <div class="brand-title-row">
+          <h1 class="brand-name">Lastro</h1>
+          <span class="version-pill">v__LASTRO_VERSION__</span>
+        </div>
+        <p class="brand-subtitle">Conciliação financeira 100% local e offline</p>
+      </div>
+      <div class="privacy-badge" role="status">
+        <span class="privacy-dot" aria-hidden="true"></span>
+        <span>Seus arquivos não saem deste computador</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container app-main">
+    <div id="global-alert" class="alert-banner" role="alert" hidden>
+      <div class="alert-content">
+        <strong id="global-alert-title" class="alert-title"></strong>
+        <p id="global-alert-message" class="alert-message"></p>
+      </div>
+      <button type="button" id="global-alert-close" class="btn-icon" aria-label="Fechar aviso">×</button>
+    </div>
+
+    <!-- PASSO 1: SEUS ARQUIVOS -->
+    <section class="step-section" aria-labelledby="step-1-heading">
+      <div class="step-header">
+        <span class="step-number">1</span>
+        <div>
+          <h2 id="step-1-heading" class="step-title">Seus arquivos</h2>
+          <p class="step-desc">Envie a planilha ou exportação do ERP e o extrato bancário nos formatos CSV, Excel (.xlsx) ou OFX.</p>
+        </div>
+      </div>
+
+      <div class="shortcuts-bar">
+        <div class="shortcut-group">
+          <label for="preset-select" class="inline-label">Preset:</label>
+          <select id="preset-select" class="select-compact">
+            <option value="auto">Automático</option>
+            <option value="bradesco">Bradesco</option>
+            <option value="inter">Inter</option>
+            <option value="stone">Stone</option>
+            <option value="stripe">Stripe</option>
+          </select>
+        </div>
+        <div class="shortcut-actions">
+          <label class="btn btn-subtle btn-sm file-trigger">
+            Importar lastro.toml
+            <input id="input-config" type="file" accept=".toml" class="sr-only">
+          </label>
+          <label class="btn btn-subtle btn-sm file-trigger">
+            Importar decisions.json
+            <input id="input-decisions" type="file" accept=".json" class="sr-only">
+          </label>
+          <span id="shortcut-status" class="shortcut-status" aria-live="polite"></span>
+        </div>
+      </div>
+
+      <div class="upload-grid">
+        <!-- LADO ESQUERDO -->
+        <article class="card upload-card" data-slot="left">
+          <div class="upload-card-head">
+            <h3 class="card-title">Planilha / ERP</h3>
+            <span class="side-tag">Esquerda</span>
+          </div>
+
+          <div id="dropzone-left" class="dropzone" tabindex="0" role="button" aria-label="Selecionar ou arrastar arquivo da Planilha ou ERP">
+            <input id="file-left" type="file" accept=".csv,.xlsx,.ofx" class="sr-only">
+            <p class="dropzone-primary">Arraste o arquivo aqui ou <span class="dropzone-link">clique para escolher</span></p>
+            <p class="dropzone-hint">Aceita CSV, Excel (.xlsx) ou OFX</p>
+          </div>
+
+          <div id="status-left" class="upload-status" hidden>
+            <div class="upload-file-row">
+              <strong id="filename-left" class="upload-filename"></strong>
+              <span id="filesize-left" class="upload-filesize tabular"></span>
+            </div>
+            <p id="badge-left" class="status-badge"></p>
+            <div id="sheet-row-left" class="sheet-row" hidden>
+              <label for="sheet-left" class="inline-label">Aba da planilha:</label>
+              <select id="sheet-left" class="select-compact"></select>
+            </div>
+            <div id="warnings-left" class="inspect-warnings" hidden></div>
+          </div>
+
+          <details id="details-left" class="adjust-details">
+            <summary>Ajustar colunas e leitura</summary>
+            <div class="adjust-grid">
+              <div class="field">
+                <label for="left-encoding">Codificação (encoding)</label>
+                <input id="left-encoding" type="text" value="utf-8-sig" placeholder="utf-8-sig ou cp1252">
+              </div>
+              <div class="field">
+                <label for="left-delimiter">Delimitador CSV</label>
+                <select id="left-delimiter">
+                  <option value="">Automático</option>
+                  <option value=";">Ponto e vírgula (;)</option>
+                  <option value=",">Vírgula (,)</option>
+                  <option value="\t">Tabulação (TAB)</option>
+                  <option value="|">Barra vertical (|)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="left-skip-rows">Linhas iniciais puladas</label>
+                <input id="left-skip-rows" type="number" min="0" step="1" value="0">
+              </div>
+              <div class="field">
+                <label for="left-date-format">Formato de data</label>
+                <select id="left-date-format">
+                  <option value="auto">Automático</option>
+                  <option value="br">Brasileiro (DD/MM/AAAA)</option>
+                  <option value="iso">ISO (AAAA-MM-DD)</option>
+                  <option value="us">Americano (MM/DD/AAAA)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="left-decimal">Formato numérico</label>
+                <select id="left-decimal">
+                  <option value="auto">Automático</option>
+                  <option value="br">Brasileiro (1.234,56)</option>
+                  <option value="us">Americano (1,234.56)</option>
+                  <option value="iso">ISO (1234.56)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="left-amount-mode">Colunas de valor</label>
+                <select id="left-amount-mode">
+                  <option value="single">Coluna única de valor</option>
+                  <option value="credit_debit">Crédito e Débito separados</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="left-date-col">Coluna de Data</label>
+                <input id="left-date-col" type="text" list="headers-left" placeholder="Ex.: Data">
+              </div>
+              <div class="field" id="left-single-amount-wrap">
+                <label for="left-amount-col">Coluna de Valor</label>
+                <input id="left-amount-col" type="text" list="headers-left" placeholder="Ex.: Valor">
+              </div>
+              <div class="field" id="left-credit-wrap" hidden>
+                <label for="left-credit-col">Coluna de Crédito</label>
+                <input id="left-credit-col" type="text" list="headers-left" placeholder="Ex.: Credito">
+              </div>
+              <div class="field" id="left-debit-wrap" hidden>
+                <label for="left-debit-col">Coluna de Débito</label>
+                <input id="left-debit-col" type="text" list="headers-left" placeholder="Ex.: Debito">
+              </div>
+              <div class="field">
+                <label for="left-desc-col">Coluna de Descrição</label>
+                <input id="left-desc-col" type="text" list="headers-left" placeholder="Opcional">
+              </div>
+              <div class="field">
+                <label for="left-id-col">Coluna de ID (opcional)</label>
+                <input id="left-id-col" type="text" list="headers-left" placeholder="Gerado automaticamente se vazio">
+              </div>
+              <div class="field field-wide">
+                <label for="left-ignore-patterns">Ignorar linhas de saldo/subtotal (separar por vírgula)</label>
+                <input id="left-ignore-patterns" type="text" placeholder="Ex.: SALDO ANTERIOR, TOTAL">
+              </div>
+            </div>
+            <datalist id="headers-left"></datalist>
+          </details>
+        </article>
+
+        <!-- LADO DIREITO -->
+        <article class="card upload-card" data-slot="right">
+          <div class="upload-card-head">
+            <h3 class="card-title">Extrato bancário</h3>
+            <span class="side-tag">Direita</span>
+          </div>
+
+          <div id="dropzone-right" class="dropzone" tabindex="0" role="button" aria-label="Selecionar ou arrastar arquivo do Extrato bancário">
+            <input id="file-right" type="file" accept=".csv,.xlsx,.ofx" class="sr-only">
+            <p class="dropzone-primary">Arraste o arquivo aqui ou <span class="dropzone-link">clique para escolher</span></p>
+            <p class="dropzone-hint">Aceita OFX, CSV ou Excel (.xlsx)</p>
+          </div>
+
+          <div id="status-right" class="upload-status" hidden>
+            <div class="upload-file-row">
+              <strong id="filename-right" class="upload-filename"></strong>
+              <span id="filesize-right" class="upload-filesize tabular"></span>
+            </div>
+            <p id="badge-right" class="status-badge"></p>
+            <div id="sheet-row-right" class="sheet-row" hidden>
+              <label for="sheet-right" class="inline-label">Aba da planilha:</label>
+              <select id="sheet-right" class="select-compact"></select>
+            </div>
+            <div id="warnings-right" class="inspect-warnings" hidden></div>
+          </div>
+
+          <details id="details-right" class="adjust-details">
+            <summary>Ajustar colunas e leitura</summary>
+            <div class="adjust-grid">
+              <div class="field">
+                <label for="right-encoding">Codificação (encoding)</label>
+                <input id="right-encoding" type="text" value="utf-8-sig" placeholder="utf-8-sig ou cp1252">
+              </div>
+              <div class="field">
+                <label for="right-delimiter">Delimitador CSV</label>
+                <select id="right-delimiter">
+                  <option value="">Automático</option>
+                  <option value=";">Ponto e vírgula (;)</option>
+                  <option value=",">Vírgula (,)</option>
+                  <option value="\t">Tabulação (TAB)</option>
+                  <option value="|">Barra vertical (|)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="right-skip-rows">Linhas iniciais puladas</label>
+                <input id="right-skip-rows" type="number" min="0" step="1" value="0">
+              </div>
+              <div class="field">
+                <label for="right-date-format">Formato de data</label>
+                <select id="right-date-format">
+                  <option value="auto">Automático</option>
+                  <option value="br">Brasileiro (DD/MM/AAAA)</option>
+                  <option value="iso">ISO (AAAA-MM-DD)</option>
+                  <option value="us">Americano (MM/DD/AAAA)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="right-decimal">Formato numérico</label>
+                <select id="right-decimal">
+                  <option value="auto">Automático</option>
+                  <option value="br">Brasileiro (1.234,56)</option>
+                  <option value="us">Americano (1,234.56)</option>
+                  <option value="iso">ISO (1234.56)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="right-amount-mode">Colunas de valor</label>
+                <select id="right-amount-mode">
+                  <option value="single">Coluna única de valor</option>
+                  <option value="credit_debit">Crédito e Débito separados</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="right-date-col">Coluna de Data</label>
+                <input id="right-date-col" type="text" list="headers-right" placeholder="Ex.: Data">
+              </div>
+              <div class="field" id="right-single-amount-wrap">
+                <label for="right-amount-col">Coluna de Valor</label>
+                <input id="right-amount-col" type="text" list="headers-right" placeholder="Ex.: Valor">
+              </div>
+              <div class="field" id="right-credit-wrap" hidden>
+                <label for="right-credit-col">Coluna de Crédito</label>
+                <input id="right-credit-col" type="text" list="headers-right" placeholder="Ex.: Credito">
+              </div>
+              <div class="field" id="right-debit-wrap" hidden>
+                <label for="right-debit-col">Coluna de Débito</label>
+                <input id="right-debit-col" type="text" list="headers-right" placeholder="Ex.: Debito">
+              </div>
+              <div class="field">
+                <label for="right-desc-col">Coluna de Descrição</label>
+                <input id="right-desc-col" type="text" list="headers-right" placeholder="Opcional">
+              </div>
+              <div class="field">
+                <label for="right-id-col">Coluna de ID (opcional)</label>
+                <input id="right-id-col" type="text" list="headers-right" placeholder="Gerado automaticamente se vazio">
+              </div>
+              <div class="field field-wide">
+                <label for="right-ignore-patterns">Ignorar linhas de saldo/subtotal (separar por vírgula)</label>
+                <input id="right-ignore-patterns" type="text" placeholder="Ex.: SALDO ANTERIOR, TOTAL">
+              </div>
+            </div>
+            <datalist id="headers-right"></datalist>
+          </details>
+        </article>
+      </div>
+    </section>
+
+    <!-- PASSO 2: REGRAS DA CONCILIAÇÃO -->
+    <section class="step-section" aria-labelledby="step-2-heading">
+      <div class="step-header">
+        <span class="step-number">2</span>
+        <div>
+          <h2 id="step-2-heading" class="step-title">Regras da conciliação</h2>
+          <p class="step-desc">Defina a tolerância de datas entre o lançamento e o extrato e, se houver, as taxas de maquininha.</p>
+        </div>
+      </div>
+
+      <div class="card rules-card">
+        <div class="rules-grid">
+          <div class="rule-block">
+            <h3 class="rule-block-title">Janela de datas</h3>
+            <div class="field-row-3">
+              <div class="field">
+                <label for="rule-days-before">Dias antes</label>
+                <input id="rule-days-before" type="number" min="0" step="1" value="0">
+              </div>
+              <div class="field">
+                <label for="rule-days-after">Dias depois</label>
+                <input id="rule-days-after" type="number" min="0" step="1" value="2">
+              </div>
+              <div class="field">
+                <label for="rule-calendar-mode">Contagem</label>
+                <select id="rule-calendar-mode">
+                  <option value="business" selected>Dias úteis</option>
+                  <option value="calendar">Dias corridos</option>
+                </select>
+              </div>
+            </div>
+            <label class="check-row">
+              <input id="rule-br-holidays" type="checkbox" checked>
+              <span>Considerar feriados nacionais (BR)</span>
+            </label>
+          </div>
+
+          <div class="rule-block">
+            <h3 class="rule-block-title">Desempate por descrição</h3>
+            <label class="check-row">
+              <input id="rule-desc-tiebreak" type="checkbox">
+              <span>Usar descrição para desempatar valores iguais</span>
+            </label>
+            <p class="field-help">Ajuda em mensalidades ou lotes de mesmo valor sem chutar quando o texto também empata.</p>
+          </div>
+        </div>
+
+        <div class="rule-block fee-block">
+          <div class="fee-header">
+            <div>
+              <h3 class="rule-block-title">Taxa / Maquininha (opcional)</h3>
+              <p class="field-help">Informe taxas percentuais (ex.: 2,49%) e/ou fixas (ex.: R$ 0,50) descontadas na liquidação.</p>
+            </div>
+            <div class="fee-header-controls">
+              <select id="rule-fee-order" class="select-compact" aria-label="Ordem de cálculo da taxa">
+                <option value="before_sum">Por venda (antes da soma)</option>
+                <option value="after_sum">No lote total</option>
+              </select>
+              <button type="button" id="btn-add-fee" class="btn btn-subtle btn-sm">+ Adicionar taxa</button>
+            </div>
+          </div>
+          <div id="fee-rules-list" class="fee-rules-list"></div>
+        </div>
+
+        <details class="adjust-details advanced-details">
+          <summary>Opções avançadas</summary>
+          <div class="advanced-grid">
+            <div class="field">
+              <label for="adv-currency">Moeda padrão</label>
+              <input id="adv-currency" type="text" value="BRL" maxlength="3" placeholder="BRL">
+            </div>
+            <div class="field">
+              <label for="adv-timezone">Fuso horário</label>
+              <input id="adv-timezone" type="text" value="America/Sao_Paulo" placeholder="America/Sao_Paulo">
+            </div>
+            <div class="field">
+              <label for="adv-holidays">Feriados extras (AAAA-MM-DD, vírgula)</label>
+              <input id="adv-holidays" type="text" placeholder="Ex.: 2026-01-25, 2026-07-09">
+            </div>
+            <div class="field">
+              <label for="adv-max-residual">Resíduo máximo (centavos)</label>
+              <input id="adv-max-residual" type="number" min="0" step="1" value="0">
+            </div>
+          </div>
+          <div class="advanced-checks">
+            <label class="check-row">
+              <input id="adv-permissive" type="checkbox">
+              <span>Modo tolerante (colocar linhas inválidas em quarentena)</span>
+            </label>
+            <label class="check-row">
+              <input id="adv-no-fitid" type="checkbox">
+              <span>Ignorar chave FITID do OFX (útil para lotes 1:N)</span>
+            </label>
+            <label class="check-row">
+              <input id="adv-naive-ts" type="checkbox">
+              <span>Aceitar datas com hora sem fuso horário</span>
+            </label>
+          </div>
+        </details>
+
+        <div class="cta-row">
+          <button type="button" id="btn-reconcile" class="btn btn-primary btn-lg" disabled>
+            Conciliar arquivos
+          </button>
+          <span id="reconcile-hint" class="cta-hint">Envie os dois arquivos no Passo 1 para liberar a conciliação.</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- PASSO 3: RESULTADO E REVISÃO AO VIVO -->
+    <section id="results-section" class="step-section" aria-labelledby="step-3-heading" hidden>
+      <div class="step-header">
+        <span class="step-number">3</span>
+        <div>
+          <h2 id="step-3-heading" class="step-title">Resultado e Revisão ao Vivo</h2>
+          <p class="step-desc">Confira os valores conciliados, resolva eventuais empates na própria tela e baixe os relatórios prontos.</p>
+        </div>
+      </div>
+
+      <div id="financial-summary" class="financial-summary"></div>
+
+      <div class="card export-bar">
+        <div class="export-privacy">
+          <label class="check-row">
+            <input id="export-redact-pii" type="checkbox" checked>
+            <span>Ocultar dados pessoais nos arquivos baixados</span>
+          </label>
+          <p class="field-help">Na sua tela local exibimos as descrições para facilitar a revisão; nos arquivos compartilháveis (HTML/CSV), os dados pessoais vêm ocultos por padrão.</p>
+        </div>
+        <div class="export-actions">
+          <button type="button" id="btn-export-html" class="btn btn-subtle">Baixar HTML</button>
+          <button type="button" id="btn-export-csv" class="btn btn-subtle">Baixar CSV</button>
+          <button type="button" id="btn-export-decisions" class="btn btn-subtle">Baixar decisions.json</button>
+          <button type="button" id="btn-export-toml" class="btn btn-subtle">Salvar lastro.toml</button>
+        </div>
+      </div>
+
+      <div id="review-bar" class="card review-bar" hidden>
+        <div class="review-bar-info">
+          <strong id="review-bar-count" class="review-count"></strong>
+          <span id="review-bar-detail" class="review-detail"></span>
+        </div>
+        <div class="review-bar-inputs">
+          <input id="review-reason" type="text" placeholder="Motivo opcional (ex.: taxa de banco)">
+          <input id="review-reviewer" type="text" placeholder="Seu nome (opcional)">
+        </div>
+        <div class="review-bar-actions">
+          <button type="button" id="btn-review-clear" class="btn btn-subtle btn-sm">Limpar</button>
+          <button type="button" id="btn-review-apply" class="btn btn-primary btn-sm">Aplicar revisões e reconferir</button>
+        </div>
+      </div>
+
+      <div class="toolbar-row">
+        <div class="tabs" role="tablist" aria-label="Categorias do resultado">
+          <button type="button" class="tab-btn is-active" role="tab" aria-selected="true" data-tab="all">Todos</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="confirmed">Confirmados</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="ambiguous">Para revisar</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="unmatched">Sem vínculo</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="quarantined">Quarentena</button>
+        </div>
+        <div class="search-wrap">
+          <input id="result-search" type="search" class="search-input" placeholder="Buscar por valor, data ou descrição..." aria-label="Filtrar resultados">
+        </div>
+      </div>
+
+      <div id="results-list" class="results-list" aria-live="polite"></div>
+
+      <details id="audit-details" class="adjust-details audit-box">
+        <summary>Detalhes de auditoria e reprodutibilidade</summary>
+        <div id="audit-grid" class="audit-grid"></div>
+      </details>
+    </section>
+  </main>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

@@ -1,8 +1,9 @@
-"""Official stdlib CLI for Lastro (`lastro run`, `lastro init`, and `lastro bench`)."""
+"""Official stdlib CLI for Lastro (`ui`, `run`, `inspect`, `init`, and `bench`)."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -51,6 +52,7 @@ from lastro.io.csv_exporter import CsvExportOptions, CsvResultExporter
 from lastro.io.csv_loader import CsvColumnMapping, CsvLoadOptions, CsvRecordLoader
 from lastro.io.decisions_loader import load_manual_decisions
 from lastro.io.html_exporter import HtmlExportOptions, HtmlResultExporter
+from lastro.io.inspector import SourceInspection, inspect_source
 from lastro.io.json_exporter import JsonResultExporter
 from lastro.io.normalizer import DateFormatMode, DecimalConvention
 from lastro.io.ofx_loader import OfxLoadOptions, OfxRecordLoader
@@ -58,6 +60,7 @@ from lastro.io.xlsx_loader import XlsxLoadOptions, XlsxRecordLoader
 from lastro.ports.ingestion import LoadOutput
 from lastro.security.paths import atomic_write_bytes, resolve_safe_path
 from lastro.security.redaction import redact_text
+from lastro.ui.server import UIServerConfig, run_ui_server
 
 EXIT_OK = 0
 EXIT_CONFIG_ERROR = 2
@@ -476,6 +479,7 @@ def _export_artifacts(
     base_dir: Path | None,
     redact_html_pii: bool,
     redact_csv_pii: bool = True,
+    redact_json_pii: bool = False,
     csv_delimiter: str = ";",
     html_title: str,
     records: Sequence[CanonicalRecord] | None = None,
@@ -500,9 +504,11 @@ def _export_artifacts(
     written_html: Path | None = None
     written_csv: Path | None = None
     if json_out is not None:
-        written_json = JsonResultExporter(base_dir=base_dir).export(
-            result, json_out, overwrite=overwrite
-        )
+        written_json = JsonResultExporter(
+            base_dir=base_dir,
+            redact_pii=redact_json_pii,
+            trusted_record_ids=trusted_record_ids,
+        ).export(result, json_out, overwrite=overwrite)
     if html_out is not None:
         html_options = HtmlExportOptions(
             title=html_title,
@@ -776,6 +782,8 @@ def _handle_run(args: argparse.Namespace) -> int:
     redact_csv = True if toml_cfg.redact_csv is None else toml_cfg.redact_csv
     if getattr(args, "no_redact_csv", False):
         redact_csv = False
+
+    redact_json = _resolve_bool_flag(args, "redact_json", toml_cfg.redact_json, False)
 
     raw_csv_delim = _resolve_str(args, "csv_delimiter", toml_cfg.csv_delimiter, ";")
     csv_delimiter = _parse_delimiter(raw_csv_delim)
@@ -1107,6 +1115,7 @@ def _handle_run(args: argparse.Namespace) -> int:
         base_dir=args.base_dir,
         redact_html_pii=redact_html,
         redact_csv_pii=redact_csv,
+        redact_json_pii=redact_json,
         csv_delimiter=csv_delimiter,
         html_title="Lastro — Relatório de Conciliação",
         records=all_records,
@@ -1369,6 +1378,7 @@ _ALLOWED_CANONICAL_ROLES: frozenset[str] = frozenset(
 
 _CLI_EXAMPLES = (
     "Exemplos:\n"
+    "  lastro ui\n"
     "  lastro init --preset bradesco --out lastro.toml\n"
     "  lastro run --left erp.xlsx --right extrato.ofx --fee-rule mdr:279 "
     "--html-out relatorio.html\n"
@@ -1636,6 +1646,86 @@ _INIT_PRESETS: dict[str, str] = {
 }
 
 
+def _format_inspect_text(inspection: SourceInspection) -> str:
+    """Format a safe pt-BR summary of `SourceInspection` without local paths or PII."""
+    lines = [
+        "Lastro inspect",
+        f"  Formato           : {inspection.detected_format}",
+        f"  Encoding          : {inspection.encoding}",
+    ]
+    if inspection.detected_format == "csv":
+        if inspection.delimiter == "\t":
+            delim_label = "\\t (tab)"
+        elif inspection.delimiter is not None:
+            delim_label = inspection.delimiter
+        else:
+            delim_label = "não detectado"
+        lines.append(f"  Delimitador       : {delim_label}")
+    if inspection.detected_format == "xlsx":
+        sheets_str = ", ".join(inspection.sheet_names) if inspection.sheet_names else "—"
+        lines.append(f"  Abas              : {sheets_str}")
+        lines.append(f"  Aba selecionada   : {inspection.selected_sheet or '—'}")
+    if inspection.detected_format == "ofx":
+        lines.append(f"  Versão OFX        : {inspection.ofx_version or '—'}")
+    if inspection.detected_format in {"csv", "xlsx"}:
+        lines.append(f"  skip_rows         : {inspection.skip_rows}")
+    lines.append(f"  Linhas na amostra : {inspection.sample_row_count}")
+    if inspection.detected_currency is not None:
+        lines.append(f"  Moeda detectada   : {inspection.detected_currency}")
+    if inspection.headers:
+        safe_headers = ", ".join(redact_text(h, max_len=80) for h in inspection.headers)
+        lines.append(f"  Cabeçalhos        : {safe_headers}")
+
+    cols = inspection.suggested_columns
+    suggested_pairs = [
+        ("date_col", cols.date_col),
+        ("amount_col", cols.amount_col),
+        ("credit_col", cols.credit_col),
+        ("debit_col", cols.debit_col),
+        ("description_col", cols.description_col),
+        ("currency_col", cols.currency_col),
+        ("record_id_col", cols.record_id_col),
+        ("counterparty_col", cols.counterparty_col),
+    ]
+    present_cols = [(k, v) for k, v in suggested_pairs if v is not None]
+    if present_cols:
+        lines.append("  Colunas sugeridas :")
+        for role, col_name in present_cols:
+            lines.append(f"    {role:<16}: {redact_text(col_name, max_len=80)}")
+    elif inspection.detected_format in {"csv", "xlsx"}:
+        lines.append("  Colunas sugeridas : nenhuma identificada automaticamente")
+
+    if inspection.suggested_ignore_patterns:
+        patterns_str = ", ".join(inspection.suggested_ignore_patterns)
+        lines.append(f"  Padrões de saldo  : {patterns_str}")
+    if inspection.warnings:
+        lines.append("  Avisos            :")
+        for warn in inspection.warnings:
+            lines.append(f"    - {redact_text(warn, max_len=160)}")
+    return "\n".join(lines) + "\n"
+
+
+def _handle_inspect(args: argparse.Namespace) -> int:
+    inspection = inspect_source(
+        args.file,
+        sheet_name=args.sheet,
+        base_dir=args.base_dir,
+        allow_symlinks=False,
+    )
+    if args.as_json:
+        rendered = json.dumps(
+            inspection.to_dict(),
+            sort_keys=True,
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        sys.stdout.write(f"{rendered}\n")
+    else:
+        sys.stdout.write(_format_inspect_text(inspection))
+    return EXIT_OK
+
+
 def _handle_init(args: argparse.Namespace) -> int:
     preset: str = args.preset
     template = _INIT_PRESETS.get(preset)
@@ -1652,6 +1742,25 @@ def _handle_init(args: argparse.Namespace) -> int:
         overwrite=args.overwrite,
     )
     sys.stdout.write(f"Lastro init | preset={preset} | config_output: written\n")
+    return EXIT_OK
+
+
+def _handle_ui(args: argparse.Namespace) -> int:
+    config = UIServerConfig(host=args.host, port=args.port)
+
+    def _announce(url: str) -> None:
+        sys.stdout.write(
+            f"Lastro UI rodando localmente em {url}\n"
+            "Seus arquivos são processados 100% neste computador.\n"
+            "Pressione Ctrl+C para encerrar.\n"
+        )
+        sys.stdout.flush()
+
+    run_ui_server(
+        config,
+        open_browser=not args.no_browser,
+        on_ready=_announce,
+    )
     return EXIT_OK
 
 
@@ -2151,6 +2260,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Desliga redação de PII no arquivo CSV de saída (padrão: redação ativa).",
     )
     output_group.add_argument(
+        "--redact-json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Ativa redação de PII e IDs externos no arquivo JSON de saída (padrão: desativado).",
+    )
+    output_group.add_argument(
         "--csv-delimiter",
         default=argparse.SUPPRESS,
         help="Delimitador do CSV de saída: ';', ',' ou '\\t' (padrão: ';').",
@@ -2160,6 +2275,41 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Diretório-base opcional para confinar leitura e escrita.",
+    )
+
+    inspect_parser = subparsers.add_parser(
+        "inspect",
+        help="Inspeciona um arquivo CSV, OFX ou XLSX e sugere colunas, abas e filtros de saldo.",
+        description=(
+            "Analisa defensivamente uma amostra limitada de um arquivo CSV, OFX ou XLSX "
+            "para detectar formato, encoding, delimitador, abas, skip_rows, colunas e "
+            "padrões de saldo, sem expor caminho local ou dados sensíveis."
+        ),
+        epilog=_CLI_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    inspect_parser.add_argument(
+        "file",
+        type=Path,
+        help="Arquivo CSV, OFX ou XLSX a inspecionar.",
+    )
+    inspect_parser.add_argument(
+        "--sheet",
+        default=None,
+        help="Nome explícito da aba Excel (.xlsx) a inspecionar.",
+    )
+    inspect_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        default=False,
+        help="Emite o resumo estruturado em JSON seguro (sem caminho local nem PII).",
+    )
+    inspect_parser.add_argument(
+        "--base-dir",
+        type=Path,
+        default=None,
+        help="Diretório-base opcional para confinar a leitura do arquivo.",
     )
 
     init_parser = subparsers.add_parser(
@@ -2267,6 +2417,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="Diretório-base opcional para confinar escrita dos artefatos.",
     )
 
+    ui_parser = subparsers.add_parser(
+        "ui",
+        help="Abre o aplicativo web local do Lastro no navegador (100%% offline e loopback).",
+        description=(
+            "Inicia o servidor web local exclusivo em loopback para conciliar arquivos CSV, "
+            "Excel (.xlsx) e OFX diretamente no navegador, sem comandos de terminal."
+        ),
+        epilog=_CLI_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ui_parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help=(
+            "Endereço local de escuta (apenas loopback: 127.0.0.1, localhost ou ::1; "
+            "padrão: 127.0.0.1)."
+        ),
+    )
+    ui_parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Porta TCP local (0 escolhe automaticamente uma porta livre; padrão: 0).",
+    )
+    ui_parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        default=False,
+        help="Inicia o servidor local sem abrir o navegador automaticamente.",
+    )
+
     return parser
 
 
@@ -2283,10 +2464,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "run":
             return _handle_run(args)
+        if args.command == "inspect":
+            return _handle_inspect(args)
         if args.command == "init":
             return _handle_init(args)
         if args.command == "bench":
             return _handle_bench(args)
+        if args.command == "ui":
+            return _handle_ui(args)
         raise ConfigurationError("Unknown CLI subcommand", code="UNKNOWN_SUBCOMMAND")
     except ConfigurationError as err:
         sys.stderr.write(f"{_format_lastro_error(err)}\n")

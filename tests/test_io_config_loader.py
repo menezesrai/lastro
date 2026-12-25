@@ -94,6 +94,7 @@ desc_col = ""
 overwrite = true
 redact_html = false
 redact_csv = false
+redact_json = true
 csv_delimiter = ","
 """,
         )
@@ -165,6 +166,7 @@ csv_delimiter = ","
         assert cfg.overwrite is True
         assert cfg.redact_html is False
         assert cfg.redact_csv is False
+        assert cfg.redact_json is True
         assert cfg.csv_delimiter == ","
 
     def test_empty_toml_returns_unset_defaults(self, tmp_path: Path) -> None:
@@ -303,7 +305,7 @@ class TestConfigLoaderValidationAndSecurity:
             '[[fees.rules]]\nname = "mdr"\nrate_bps = 100\nextra = 1\n',
             '[left]\ndate_column = "Data"\n',
             '[right]\ncredit_column = "C"\n',
-            "[output]\nredact_json = true\n",
+            "[output]\nunknown_output_key = true\n",
         ],
     )
     def test_rejects_unknown_sections_and_keys(self, tmp_path: Path, content: str) -> None:

@@ -15,6 +15,14 @@ from lastro.io.html_exporter import (
     format_amount_equation,
     format_minor_currency,
 )
+from lastro.io.inspector import (
+    DEFAULT_MAX_SAMPLE_BYTES,
+    DEFAULT_SAMPLE_ROWS,
+    DetectedFormat,
+    SourceInspection,
+    SuggestedColumnMapping,
+    inspect_source,
+)
 from lastro.io.json_exporter import JsonResultExporter
 from lastro.io.normalizer import (
     DateFormatMode,
@@ -35,6 +43,8 @@ from lastro.io.xlsx_loader import MAX_XLSX_ENTRIES, XlsxLoadOptions, XlsxRecordL
 
 __all__ = [
     "CSV_EXPORT_COLUMNS",
+    "DEFAULT_MAX_SAMPLE_BYTES",
+    "DEFAULT_SAMPLE_ROWS",
     "MAX_CONFIG_BYTES",
     "MAX_DECISIONS_BYTES",
     "MAX_XLSX_ENTRIES",
@@ -46,6 +56,7 @@ __all__ = [
     "DateFormatMode",
     "DecimalConvention",
     "DefaultRecordNormalizer",
+    "DetectedFormat",
     "HtmlExportOptions",
     "HtmlResultExporter",
     "JsonResultExporter",
@@ -53,6 +64,8 @@ __all__ = [
     "OfxRecordLoader",
     "RunFileConfig",
     "SideFileConfig",
+    "SourceInspection",
+    "SuggestedColumnMapping",
     "XlsxLoadOptions",
     "XlsxRecordLoader",
     "build_canonical_content_key",
@@ -61,6 +74,7 @@ __all__ = [
     "default_decimal_places",
     "format_amount_equation",
     "format_minor_currency",
+    "inspect_source",
     "load_manual_decisions",
     "load_run_config",
     "normalize_description",

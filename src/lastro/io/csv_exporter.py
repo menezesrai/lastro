@@ -16,13 +16,15 @@ from lastro.domain.decisions import (
 )
 from lastro.domain.errors import ConfigurationError, InputSecurityError
 from lastro.domain.records import CanonicalRecord, QuarantineRecord, Side
-from lastro.io.html_exporter import (
-    _CARDINALITY_LABELS,
+from lastro.io._redaction import (
     _build_record_display_id_map,
     _clean_identifier,
     _clean_text,
     _opposite_side,
     _resolve_display_id,
+)
+from lastro.io.html_exporter import (
+    _CARDINALITY_LABELS,
     format_minor_currency,
 )
 from lastro.security.paths import atomic_write_bytes

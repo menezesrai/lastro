@@ -41,6 +41,7 @@ from lastro.io import (
     JsonResultExporter,
     format_amount_equation,
     format_minor_currency,
+    load_manual_decisions,
 )
 from lastro.ports.export import ResultExporter
 
@@ -1114,3 +1115,325 @@ class TestHtmlResultExporter:
         assert "FORNECEDOR B" in unredacted_html
         assert "<img src=x onerror=alert(1)>" not in unredacted_html
         assert "</script><script>" not in unredacted_html
+
+    def test_financial_summary_multi_currency_exact_integers_fees_and_no_double_counting(
+        self,
+    ) -> None:
+        usd = CurrencyCode("USD")
+        records = (
+            # BRL confirmed with fee + residual: 1000.00 - 970.00 = 27.90 fee + 2.10 residual
+            CanonicalRecord("L-brl-1", Side.LEFT, Money(100_000, BRL), date(2026, 5, 1)),
+            CanonicalRecord("R-brl-1", Side.RIGHT, Money(97_000, BRL), date(2026, 5, 2)),
+            # BRL ambiguous: 1 left record appearing in 2 competing hypotheses (no double count!)
+            CanonicalRecord("L-brl-amb", Side.LEFT, Money(50_000, BRL), date(2026, 5, 3)),
+            CanonicalRecord("R-brl-amb1", Side.RIGHT, Money(50_000, BRL), date(2026, 5, 3)),
+            CanonicalRecord("R-brl-amb2", Side.RIGHT, Money(50_000, BRL), date(2026, 5, 4)),
+            # BRL unmatched: 1 normal left + 1 manually acknowledged left + 1 normal right
+            CanonicalRecord("L-brl-unm", Side.LEFT, Money(12_345, BRL), date(2026, 5, 5)),
+            CanonicalRecord("L-brl-ack", Side.LEFT, Money(20_000, BRL), date(2026, 5, 6)),
+            CanonicalRecord("R-brl-unm", Side.RIGHT, Money(8_000, BRL), date(2026, 5, 6)),
+            # USD confirmed + unmatched
+            CanonicalRecord("L-usd-1", Side.LEFT, Money(25_000, usd), date(2026, 5, 1)),
+            CanonicalRecord("R-usd-1", Side.RIGHT, Money(24_250, usd), date(2026, 5, 2)),
+            CanonicalRecord("R-usd-unm", Side.RIGHT, Money(4_500, usd), date(2026, 5, 4)),
+        )
+
+        result = ReconciliationResult(
+            audit=AuditMetadata(
+                engine_version="1.2.0+global",
+                schema_version="1.0",
+                config_fingerprint="a" * 64,
+                left_source_sha256="b" * 64,
+                right_source_sha256="c" * 64,
+                seed=0,
+            ),
+            confirmed=(
+                MatchDecision(
+                    decision_id="global-1111111111abcdef",
+                    left_ids=("L-usd-1",),
+                    right_ids=("R-usd-1",),
+                    cardinality=MatchCardinality.ONE_TO_ONE,
+                    rule_name="pairwise_fee_window",
+                    cost_units=5,
+                    explanation=AmountExplanation(
+                        usd,
+                        left_total_minor=25_000,
+                        right_total_minor=24_250,
+                        fee_minor=750,
+                        fee_rule_name="stripe",
+                    ),
+                ),
+                MatchDecision(
+                    decision_id="global-2222222222abcdef",
+                    left_ids=("L-brl-1",),
+                    right_ids=("R-brl-1",),
+                    cardinality=MatchCardinality.ONE_TO_ONE,
+                    rule_name="pairwise_fee_window",
+                    cost_units=5,
+                    explanation=AmountExplanation(
+                        BRL,
+                        left_total_minor=100_000,
+                        right_total_minor=97_000,
+                        fee_minor=2_790,
+                        residual_minor=210,
+                        fee_rule_name="mdr",
+                    ),
+                ),
+            ),
+            ambiguous=(
+                AmbiguousCase(
+                    case_id="review-1111111111abcdef",
+                    kind=AmbiguityKind.TIE_WITHIN_EPSILON,
+                    left_ids=("L-brl-amb",),
+                    right_ids=("R-brl-amb1", "R-brl-amb2"),
+                    hypotheses=(
+                        CandidateHypothesis(
+                            left_ids=("L-brl-amb",),
+                            right_ids=("R-brl-amb1",),
+                            cardinality=MatchCardinality.ONE_TO_ONE,
+                            rule_name="pairwise_exact_window",
+                            cost_units=10,
+                            explanation=AmountExplanation(BRL, 50_000, 50_000),
+                        ),
+                        CandidateHypothesis(
+                            left_ids=("L-brl-amb",),
+                            right_ids=("R-brl-amb2",),
+                            cardinality=MatchCardinality.ONE_TO_ONE,
+                            rule_name="pairwise_exact_window",
+                            cost_units=10,
+                            explanation=AmountExplanation(BRL, 50_000, 50_000),
+                        ),
+                    ),
+                    reason="Empate exato entre dois lançamentos",
+                ),
+            ),
+            unmatched=(
+                UnmatchedRecord(
+                    record_id="L-brl-unm",
+                    side=Side.LEFT,
+                    reason_code=UnmatchedReasonCode.NO_CANDIDATE_IN_WINDOW,
+                ),
+                UnmatchedRecord(
+                    record_id="L-brl-ack",
+                    side=Side.LEFT,
+                    reason_code=UnmatchedReasonCode.MANUAL_ACKNOWLEDGED,
+                    detail="Tarifa reconhecida",
+                ),
+                UnmatchedRecord(
+                    record_id="R-brl-unm",
+                    side=Side.RIGHT,
+                    reason_code=UnmatchedReasonCode.NO_CANDIDATE_IN_WINDOW,
+                ),
+                UnmatchedRecord(
+                    record_id="R-usd-unm",
+                    side=Side.RIGHT,
+                    reason_code=UnmatchedReasonCode.OUTSIDE_DATE_WINDOW,
+                ),
+            ),
+            quarantined=(),
+            metrics=ReconciliationMetrics(
+                left_total=5,
+                right_total=6,
+                left_confirmed=2,
+                right_confirmed=2,
+                left_ambiguous=1,
+                right_ambiguous=2,
+                left_unmatched=2,
+                right_unmatched=2,
+                quarantined_total=0,
+                confirmed_groups=2,
+                ambiguous_cases=1,
+                budget_exceeded_cases=0,
+            ),
+        )
+
+        html_doc = HtmlResultExporter(HtmlExportOptions(redact_pii=True)).render_html(
+            result, records=records
+        )
+        embedded = _extract_embedded_json(html_doc)
+        _assert_no_floats(embedded)
+
+        assert "Resumo Financeiro" in html_doc
+        summary = embedded["financial_summary"]
+        assert isinstance(summary, list)
+        assert [row["currency"] for row in summary if isinstance(row, dict)] == ["BRL", "USD"]
+
+        brl_row, usd_row = summary[0], summary[1]
+        assert isinstance(brl_row, dict) and isinstance(usd_row, dict)
+        assert brl_row["confirmed_groups"] == 1
+        assert brl_row["confirmed_left_minor"] == 100_000
+        assert brl_row["confirmed_right_minor"] == 97_000
+        assert brl_row["confirmed_fee_minor"] == 2_790
+        assert brl_row["confirmed_residual_minor"] == 210
+        # Ambiguous left record L-brl-amb counted ONCE (500,00), NOT twice (1.000,00)
+        assert brl_row["ambiguous_left_count"] == 1
+        assert brl_row["ambiguous_left_minor"] == 50_000
+        assert brl_row["ambiguous_right_count"] == 2
+        assert brl_row["ambiguous_right_minor"] == 100_000
+        # Unmatched includes normal + acknowledged, with acknowledged tracked separately
+        assert brl_row["unmatched_left_minor"] == 32_345
+        assert brl_row["unmatched_right_minor"] == 8_000
+        assert brl_row["unmatched_acknowledged_count"] == 1
+        assert brl_row["unmatched_acknowledged_left_minor"] == 20_000
+
+        assert usd_row["confirmed_groups"] == 1
+        assert usd_row["confirmed_left_minor"] == 25_000
+        assert usd_row["confirmed_right_minor"] == 24_250
+        assert usd_row["confirmed_fee_minor"] == 750
+        assert usd_row["unmatched_right_minor"] == 4_500
+
+        # Formatted currency strings rendered in static HTML
+        for expected in (
+            "BRL 1.000,00",
+            "BRL 970,00",
+            "BRL 27,90",
+            "BRL 2,10",
+            "BRL 500,00",
+            "BRL 323,45",
+            "BRL 80,00",
+            "BRL 200,00",
+            "USD 250,00",
+            "USD 242,50",
+            "USD 7,50",
+            "USD 45,00",
+            "Reconhecidos manualmente:",
+        ):
+            assert expected in html_doc
+
+    def test_interactive_review_controls_roundtrip_decisions_json_and_pii_guard(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Real ambiguous + unmatched scenario with safe external IDs (E08, B07, B08, E09)
+        left_records = (
+            CanonicalRecord("E08", Side.LEFT, Money(50_000, BRL), date(2026, 5, 10)),
+            CanonicalRecord("E09", Side.LEFT, Money(15_000, BRL), date(2026, 5, 25)),
+        )
+        right_records = (
+            CanonicalRecord("B07", Side.RIGHT, Money(50_000, BRL), date(2026, 5, 10)),
+            CanonicalRecord("B08", Side.RIGHT, Money(50_000, BRL), date(2026, 5, 10)),
+        )
+        config = ReconciliationConfig(seed=0)
+        result = global_pipeline().run(left_records, right_records, config)
+        assert len(result.ambiguous) == 1
+        assert len(result.unmatched) == 1
+
+        html_doc = HtmlResultExporter(HtmlExportOptions(redact_pii=True)).render_html(
+            result, records=(*left_records, *right_records)
+        )
+        for token in (
+            "Escolher esta hipótese",
+            "Selecionada ✓",
+            "Reconhecer",
+            "Limpar seleções",
+            "Baixar decisions.json",
+            "Motivo (opcional)",
+            "Revisor (opcional)",
+            "URL.createObjectURL",
+            "new Blob",
+            'aria-live="polite"',
+            'aria-pressed="false"',
+        ):
+            assert token in html_doc
+
+        embedded = _extract_embedded_json(html_doc)
+        assert embedded["has_redacted_ids"] is False
+        amb_list = embedded["ambiguous"]
+        unm_list = embedded["unmatched"]
+        assert isinstance(amb_list, list) and isinstance(amb_list[0], dict)
+        assert isinstance(unm_list, list) and isinstance(unm_list[0], dict)
+        hyps = amb_list[0]["hypotheses"]
+        assert isinstance(hyps, list) and len(hyps) == 2 and isinstance(hyps[0], dict)
+        assert hyps[0]["has_redacted_ids"] is False
+        assert unm_list[0]["has_redacted_ids"] is False
+
+        # Construct decisions.json using the exact schema emitted by buildDecisionsPayload()
+        decisions_payload: dict[str, object] = {
+            "schema_version": "1.0",
+            "confirm": [
+                {
+                    "left_ids": hyps[0]["left_ids"],
+                    "right_ids": hyps[0]["right_ids"],
+                    "reason": "Conferido no comprovante",
+                    "reviewer": "Ana",
+                }
+            ],
+            "acknowledge_unmatched": [
+                {
+                    "side": unm_list[0]["side"],
+                    "record_id": unm_list[0]["record_id"],
+                    "reason": "Lançamento futuro",
+                    "reviewer": "Ana",
+                }
+            ],
+        }
+        decisions_path = tmp_path / "decisions.json"
+        decisions_path.write_text(json.dumps(decisions_payload, indent=2) + "\n", encoding="utf-8")
+
+        loaded = load_manual_decisions(decisions_path, base_dir=tmp_path)
+        assert len(loaded.confirms) == 1
+        assert len(loaded.acknowledgements) == 1
+
+        rerun = global_pipeline().run(
+            left_records,
+            right_records,
+            config,
+            manual_decisions=loaded,
+        )
+        assert rerun.metrics.confirmed_groups == 1
+        assert rerun.metrics.ambiguous_cases == 0
+        assert any(
+            u.record_id == "E09" and u.reason_code is UnmatchedReasonCode.MANUAL_ACKNOWLEDGED
+            for u in rerun.unmatched
+        )
+
+        # Re-rendered HTML shows MANUAL_ACKNOWLEDGED without a second Reconhecer button for E09
+        rerun_html = HtmlResultExporter(HtmlExportOptions(redact_pii=True)).render_html(
+            rerun, records=(*left_records, *right_records)
+        )
+        assert '<span class="badge badge-confirmed">Reconhecido</span>' in rerun_html
+
+        # 2. External PII IDs with redact_pii=True: zero leak + has_redacted_ids=True guard
+        pii_left = (
+            CanonicalRecord("cpf-12345678901", Side.LEFT, Money(50_000, BRL), date(2026, 5, 10)),
+            CanonicalRecord(
+                "cliente@empresa.example", Side.LEFT, Money(15_000, BRL), date(2026, 5, 25)
+            ),
+        )
+        pii_right = (
+            CanonicalRecord(
+                "cc4111111111111111", Side.RIGHT, Money(50_000, BRL), date(2026, 5, 10)
+            ),
+            CanonicalRecord(
+                "cc5555555555555555", Side.RIGHT, Money(50_000, BRL), date(2026, 5, 10)
+            ),
+        )
+        pii_res = global_pipeline().run(pii_left, pii_right, config)
+        pii_html = HtmlResultExporter(HtmlExportOptions(redact_pii=True)).render_html(
+            pii_res, records=(*pii_left, *pii_right)
+        )
+        for secret in (
+            "12345678901",
+            "cliente@empresa.example",
+            "4111111111111111",
+            "5555555555555555",
+        ):
+            assert secret not in pii_html
+        assert "--no-redact-html" in pii_html
+
+        pii_embedded = _extract_embedded_json(pii_html)
+        assert pii_embedded["has_redacted_ids"] is True
+        pii_amb = pii_embedded["ambiguous"]
+        pii_unm = pii_embedded["unmatched"]
+        assert isinstance(pii_amb, list) and isinstance(pii_amb[0], dict)
+        assert isinstance(pii_amb[0]["hypotheses"], list)
+        assert isinstance(pii_amb[0]["hypotheses"][0], dict)
+        assert pii_amb[0]["hypotheses"][0]["has_redacted_ids"] is True
+        assert isinstance(pii_unm, list) and isinstance(pii_unm[0], dict)
+        assert pii_unm[0]["has_redacted_ids"] is True
+
+        # With redact_pii=False, has_redacted_ids is False
+        local_html = HtmlResultExporter(HtmlExportOptions(redact_pii=False)).render_html(
+            pii_res, records=(*pii_left, *pii_right)
+        )
+        local_embedded = _extract_embedded_json(local_html)
+        assert local_embedded["has_redacted_ids"] is False

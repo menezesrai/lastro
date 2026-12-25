@@ -2899,17 +2899,205 @@ record_id_col = "coluna_errada_sobrescrita"
         assert dup_id not in cap_xlsx.err
 
 
+class TestCliRedactJson:
+    def test_cli_redact_json_flag_and_toml_precedence(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        left_csv = _write_text(
+            tmp_path / "left.csv",
+            "id,date,amount,description\n"
+            "cpf-12345678901,2026-05-10,100.00,PIX Alfa\n"
+            "cliente@empresa.example,2026-05-20,55.00,Orfao\n",
+        )
+        right_csv = _write_text(
+            tmp_path / "right.csv",
+            "id,date,amount,description\n"
+            "cc4111111111111111,2026-05-10,100.00,PIX Alfa\n",
+        )
+
+        # 1. Default (no --redact-json): raw external IDs preserved
+        json_default = tmp_path / "default.json"
+        code_def = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--id-col",
+                "id",
+                "--json-out",
+                str(json_default),
+            ]
+        )
+        capsys.readouterr()
+        assert code_def == EXIT_OK
+        raw_def = json_default.read_text(encoding="utf-8")
+        assert "cpf-12345678901" in raw_def
+        assert "cc4111111111111111" in raw_def
+        assert "cliente@empresa.example" in raw_def
+
+        # 2. CLI --redact-json masks external PII IDs
+        json_cli = tmp_path / "cli_redacted.json"
+        code_cli = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--id-col",
+                "id",
+                "--redact-json",
+                "--json-out",
+                str(json_cli),
+            ]
+        )
+        capsys.readouterr()
+        assert code_cli == EXIT_OK
+        raw_cli = json_cli.read_text(encoding="utf-8")
+        for secret in ("12345678901", "4111111111111111", "cliente@empresa.example"):
+            assert secret not in raw_cli
+        parsed_cli = json.loads(raw_cli)
+        assert parsed_cli["confirmed"][0]["left_ids"] == ["cpf-[NUMBER]"]
+        assert parsed_cli["confirmed"][0]["right_ids"] == ["cc[NUMBER]"]
+        assert parsed_cli["unmatched"][0]["record_id"] == "[EMAIL]"
+
+        # 3. lastro.toml [output] redact_json = true activates JSON redaction
+        toml_true = _write_text(
+            tmp_path / "redact_true.toml",
+            '[left]\nid_col = "id"\n[right]\nid_col = "id"\n[output]\nredact_json = true\n',
+        )
+        json_toml = tmp_path / "toml_redacted.json"
+        code_toml = main(
+            [
+                "run",
+                "--config",
+                str(toml_true),
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--json-out",
+                str(json_toml),
+            ]
+        )
+        capsys.readouterr()
+        assert code_toml == EXIT_OK
+        raw_toml = json_toml.read_text(encoding="utf-8")
+        assert "12345678901" not in raw_toml
+        assert "4111111111111111" not in raw_toml
+        assert "cliente@empresa.example" not in raw_toml
+
+        # 4. Precedence defaults < TOML (false) < CLI (--redact-json)
+        toml_false = _write_text(
+            tmp_path / "redact_false.toml",
+            '[left]\nid_col = "id"\n[right]\nid_col = "id"\n[output]\nredact_json = false\n',
+        )
+        json_override = tmp_path / "cli_override.json"
+        code_ov = main(
+            [
+                "run",
+                "--config",
+                str(toml_false),
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--redact-json",
+                "--json-out",
+                str(json_override),
+            ]
+        )
+        capsys.readouterr()
+        assert code_ov == EXIT_OK
+        raw_ov = json_override.read_text(encoding="utf-8")
+        assert "12345678901" not in raw_ov
+        assert "4111111111111111" not in raw_ov
+
+        # 5. Without --id-col, internal normalizer IDs stay preserved under --redact-json
+        json_internal = tmp_path / "internal_redacted.json"
+        code_int = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--redact-json",
+                "--json-out",
+                str(json_internal),
+            ]
+        )
+        capsys.readouterr()
+        assert code_int == EXIT_OK
+        parsed_int = json.loads(json_internal.read_text(encoding="utf-8"))
+        assert parsed_int["confirmed"][0]["left_ids"][0].startswith("left-")
+        assert "[NUMBER]" not in parsed_int["confirmed"][0]["left_ids"][0]
+        assert parsed_int["confirmed"][0]["right_ids"][0].startswith("right-")
+        assert "[NUMBER]" not in parsed_int["confirmed"][0]["right_ids"][0]
+
+
+class TestCliUi:
+    def test_ui_help_exits_ok(self, capsys: pytest.CaptureFixture[str]) -> None:
+        code = main(["ui", "--help"])
+        captured = capsys.readouterr()
+        assert code == EXIT_OK
+        assert "--host" in captured.out
+        assert "--port" in captured.out
+        assert "--no-browser" in captured.out
+
+    def test_ui_rejects_non_loopback_host(self, capsys: pytest.CaptureFixture[str]) -> None:
+        code = main(["ui", "--host", "0.0.0.0", "--no-browser"])  # noqa: S104
+        captured = capsys.readouterr()
+        assert code == EXIT_CONFIG_ERROR
+        assert "[UI_NON_LOOPBACK_HOST]" in captured.err
+
+    def test_ui_announces_loopback_url_without_leaking_token_or_temp_path(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from lastro.ui import server as ui_server_mod
+
+        captured_token = ""
+        captured_temp = ""
+
+        def _fake_serve_forever(self: ui_server_mod.LastroUIServer) -> None:
+            nonlocal captured_token, captured_temp
+            captured_token = self.session_token
+            captured_temp = str(self.temp_dir)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(ui_server_mod.LastroUIServer, "serve_forever", _fake_serve_forever)
+        code = main(["ui", "--host", "127.0.0.1", "--port", "0", "--no-browser"])
+        captured = capsys.readouterr()
+        assert code == EXIT_OK
+        assert "http://127.0.0.1:" in captured.out
+        assert "Ctrl+C" in captured.out
+        assert captured_token
+        assert captured_token not in captured.out
+        assert captured_temp not in captured.out
+        assert not Path(captured_temp).exists()
+
+
 def test_cli_and_io_v11_modules_use_only_python_stdlib() -> None:
-    """Enforce zero external runtime dependencies in CLI, HTML, CSV, XLSX, holidays, and config."""
+    """Enforce zero external runtime dependencies in CLI, UI, and IO adapters."""
     repo_root = Path(__file__).resolve().parents[1]
     targets = [
         repo_root / "src" / "lastro" / "__main__.py",
         repo_root / "src" / "lastro" / "domain" / "holidays.py",
+        repo_root / "src" / "lastro" / "io" / "_redaction.py",
         repo_root / "src" / "lastro" / "io" / "config_loader.py",
         repo_root / "src" / "lastro" / "io" / "csv_exporter.py",
         repo_root / "src" / "lastro" / "io" / "html_exporter.py",
+        repo_root / "src" / "lastro" / "io" / "inspector.py",
+        repo_root / "src" / "lastro" / "io" / "json_exporter.py",
         repo_root / "src" / "lastro" / "io" / "xlsx_loader.py",
         *sorted((repo_root / "src" / "lastro" / "cli").glob("*.py")),
+        *sorted((repo_root / "src" / "lastro" / "ui").rglob("*.py")),
     ]
     allowed_roots = set(sys.stdlib_module_names) | {"lastro"}
 

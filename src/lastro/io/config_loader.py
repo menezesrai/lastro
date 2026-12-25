@@ -76,7 +76,7 @@ _ALLOWED_SIDE_KEYS: frozenset[str] = frozenset(
     }
 )
 _ALLOWED_OUTPUT_KEYS: frozenset[str] = frozenset(
-    {"overwrite", "redact_html", "redact_csv", "csv_delimiter"}
+    {"overwrite", "redact_html", "redact_csv", "redact_json", "csv_delimiter"}
 )
 
 _ALLOWED_ENGINES: frozenset[str] = frozenset({"global", "exact"})
@@ -164,6 +164,7 @@ class RunFileConfig:
     overwrite: bool | None = None
     redact_html: bool | None = None
     redact_csv: bool | None = None
+    redact_json: bool | None = None
     csv_delimiter: str | None = None
 
 
@@ -838,6 +839,7 @@ def load_run_config(
     overwrite: bool | None = None
     redact_html: bool | None = None
     redact_csv: bool | None = None
+    redact_json: bool | None = None
     csv_delimiter: str | None = None
     if out_tbl is not None:
         _check_allowed_keys(out_tbl, _ALLOWED_OUTPUT_KEYS, section="output")
@@ -847,6 +849,8 @@ def load_run_config(
             redact_html = _require_toml_bool(out_tbl["redact_html"], field="output.redact_html")
         if "redact_csv" in out_tbl:
             redact_csv = _require_toml_bool(out_tbl["redact_csv"], field="output.redact_csv")
+        if "redact_json" in out_tbl:
+            redact_json = _require_toml_bool(out_tbl["redact_json"], field="output.redact_json")
         if "csv_delimiter" in out_tbl:
             csv_delimiter = _normalize_delimiter_value(
                 out_tbl["csv_delimiter"],
@@ -883,6 +887,7 @@ def load_run_config(
         overwrite=overwrite,
         redact_html=redact_html,
         redact_csv=redact_csv,
+        redact_json=redact_json,
         csv_delimiter=csv_delimiter,
     )
 

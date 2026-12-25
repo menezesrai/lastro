@@ -355,3 +355,113 @@ class TestJsonResultExporter:
         with pytest.raises(InputSecurityError) as sym_exc:
             exporter.export(utf8_result, link, overwrite=True)
         assert sym_exc.value.code == "SYMLINK_NOT_ALLOWED"
+
+    def test_redact_pii_masks_external_ids_and_preserves_internal_ids(
+        self, tmp_path: Path
+    ) -> None:
+        safe_decision = "global-a1b2c3d4e5f60718"
+        safe_left = "left-9876543210abcdef0123#1"
+        safe_right = "right-abcdef9876543210abcd#1"
+        ext_cpf = "cpf-12345678901"
+        ext_card = "cc4111111111111111"
+        ext_email = "cliente@empresa.example"
+
+        result = ReconciliationResult(
+            audit=AuditMetadata(
+                engine_version="1.2.0+global",
+                schema_version="1.0",
+                config_fingerprint="a" * 64,
+                left_source_sha256="b" * 64,
+                right_source_sha256="c" * 64,
+                seed=0,
+            ),
+            confirmed=(
+                MatchDecision(
+                    decision_id=safe_decision,
+                    left_ids=(safe_left,),
+                    right_ids=(safe_right,),
+                    cardinality=MatchCardinality.ONE_TO_ONE,
+                    rule_name="pairwise_exact",
+                    cost_units=0,
+                    explanation=AmountExplanation(BRL, 1_000, 1_000),
+                    evidence=(f"cliente {ext_email}",),
+                ),
+                MatchDecision(
+                    decision_id=f"dec-{ext_cpf}",
+                    left_ids=(ext_cpf,),
+                    right_ids=(ext_card,),
+                    cardinality=MatchCardinality.ONE_TO_ONE,
+                    rule_name="pairwise_exact",
+                    cost_units=0,
+                    explanation=AmountExplanation(BRL, 2_000, 2_000),
+                ),
+            ),
+            ambiguous=(
+                AmbiguousCase(
+                    case_id="review-abcdef0123456789",
+                    kind=AmbiguityKind.TIE_WITHIN_EPSILON,
+                    left_ids=(ext_cpf,),
+                    right_ids=(ext_card,),
+                    hypotheses=(
+                        CandidateHypothesis(
+                            left_ids=(ext_cpf,),
+                            right_ids=(ext_card,),
+                            cardinality=MatchCardinality.ONE_TO_ONE,
+                            rule_name="pairwise_exact",
+                            cost_units=1,
+                            explanation=AmountExplanation(BRL, 2_000, 2_000),
+                        ),
+                    ),
+                    reason=f"Empate envolvendo {ext_email}",
+                ),
+            ),
+            unmatched=(
+                UnmatchedRecord(
+                    record_id=ext_cpf,
+                    side=Side.LEFT,
+                    reason_code=UnmatchedReasonCode.NO_CANDIDATE_IN_WINDOW,
+                    detail=f"Sem par para {ext_email}",
+                    nearest_candidate_id=ext_card,
+                ),
+            ),
+            quarantined=(),
+            metrics=ReconciliationMetrics(
+                left_total=3,
+                right_total=3,
+                left_confirmed=2,
+                right_confirmed=2,
+                left_ambiguous=1,
+                right_ambiguous=1,
+                left_unmatched=1,
+                right_unmatched=0,
+                quarantined_total=0,
+                confirmed_groups=2,
+                ambiguous_cases=1,
+                budget_exceeded_cases=0,
+            ),
+        )
+
+        # Default redact_pii=False preserves raw IDs
+        default_json = JsonResultExporter(base_dir=tmp_path).serialize_to_json(result)
+        assert ext_cpf in default_json
+        assert ext_card in default_json
+        assert ext_email in default_json
+
+        # redact_pii=True masks external PII IDs and preserves safe internal IDs
+        redacted_exporter = JsonResultExporter(base_dir=tmp_path, redact_pii=True)
+        assert redacted_exporter.redact_pii is True
+        redacted_json = redacted_exporter.serialize_to_json(result)
+        for secret in ("12345678901", "4111111111111111", ext_email):
+            assert secret not in redacted_json
+        assert safe_decision in redacted_json
+        assert safe_left in redacted_json
+        assert safe_right in redacted_json
+        assert "review-abcdef0123456789" in redacted_json
+
+        parsed = json.loads(redacted_json)
+        assert parsed["unmatched"][0]["record_id"] == "cpf-[NUMBER]"
+        assert parsed["unmatched"][0]["nearest_candidate_id"] == "cc[NUMBER]"
+        assert parsed["ambiguous"][0]["left_ids"] == ["cpf-[NUMBER]"]
+        assert parsed["ambiguous"][0]["right_ids"] == ["cc[NUMBER]"]
+        assert parsed["ambiguous"][0]["hypotheses"][0]["left_ids"] == ["cpf-[NUMBER]"]
+        assert parsed["ambiguous"][0]["hypotheses"][0]["right_ids"] == ["cc[NUMBER]"]
