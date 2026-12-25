@@ -1,0 +1,45 @@
+# Configuracao de exemplo do Lastro para testar conciliacao ERP (CSV) x Extrato (OFX)
+# Execute com:
+#   uv run lastro run --config examples/lastro.toml --left examples/erp.csv --right examples/extrato.ofx
+
+[run]
+engine = "global"
+currency = "BRL"
+timezone = "America/Sao_Paulo"
+permissive = false
+
+[window]
+# Janela de liquidacao em dias uteis com feriados bancarios nacionais (FEBRABAN)
+days_before = 0
+days_after = 2
+calendar_mode = "business"
+holidays_preset = "br_national"
+
+[tolerance]
+max_residual_minor = 0
+tie_epsilon = 0
+
+[fees]
+# Taxa de cartao aplicada antes da soma (arredondamento half_up)
+order = "before_sum"
+rounding = "half_up"
+
+[[fees.rules]]
+# MDR de 2,49% (249 bps) + R$ 0,50 (50 centavos fixos)
+name = "mdr"
+rate_bps = 249
+fixed_minor = 50
+
+[left]
+# Exportacao CSV do ERP (UTF-8, separador ';')
+format = "csv"
+delimiter = ";"
+date_format = "iso"
+decimal_convention = "br"
+date_col = "data"
+amount_col = "valor"
+desc_col = "descricao"
+
+[right]
+# Extrato bancario OFX 2.x
+format = "ofx"

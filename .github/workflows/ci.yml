@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Sync dependencies
+        run: uv sync --dev --python ${{ matrix.python-version }}
+
+      - name: Lint with ruff
+        run: uv run --python ${{ matrix.python-version }} ruff check .
+
+      - name: Type check with mypy
+        run: uv run --python ${{ matrix.python-version }} mypy src tests
+
+      - name: Run test suite
+        run: uv run --python ${{ matrix.python-version }} pytest -q
+
+      - name: Smoke test examples
+        run: uv run --python ${{ matrix.python-version }} lastro run --config examples/lastro.toml --left examples/erp.csv --right examples/extrato.ofx

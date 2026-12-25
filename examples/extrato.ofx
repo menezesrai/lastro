@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?OFX OFXHEADER="200" VERSION="220" SECURITY="NONE" OLDFILEUID="NONE" NEWFILEUID="NONE"?>
+<OFX>
+  <SIGNONMSGSRSV1>
+    <SONRS>
+      <STATUS>
+        <CODE>0</CODE>
+        <SEVERITY>INFO</SEVERITY>
+      </STATUS>
+      <DTSERVER>20260430180000</DTSERVER>
+      <LANGUAGE>POR</LANGUAGE>
+      <FI>
+        <ORG>BANCO EXEMPLO</ORG>
+        <FID>999</FID>
+      </FI>
+    </SONRS>
+  </SIGNONMSGSRSV1>
+  <BANKMSGSRSV1>
+    <STMTTRNRS>
+      <TRNUID>1</TRNUID>
+      <STATUS>
+        <CODE>0</CODE>
+        <SEVERITY>INFO</SEVERITY>
+      </STATUS>
+      <STMTRS>
+        <CURDEF>BRL</CURDEF>
+        <BANKACCTFROM>
+          <BANKID>0999</BANKID>
+          <ACCTID>00012345</ACCTID>
+          <ACCTTYPE>CHECKING</ACCTTYPE>
+        </BANKACCTFROM>
+        <BANKTRANLIST>
+          <DTSTART>20260401</DTSTART>
+          <DTEND>20260430</DTEND>
+          <STMTTRN>
+            <TRNTYPE>CREDIT</TRNTYPE>
+            <DTPOSTED>20260401</DTPOSTED>
+            <TRNAMT>1250.00</TRNAMT>
+            <FITID>20260401001</FITID>
+            <NAME>PADARIA AURORA</NAME>
+            <MEMO>PIX recebido Padaria Aurora</MEMO>
+          </STMTTRN>
+          <STMTTRN>
+            <TRNTYPE>CREDIT</TRNTYPE>
+            <DTPOSTED>20260406</DTPOSTED>
+            <TRNAMT>840.50</TRNAMT>
+            <FITID>20260406001</FITID>
+            <NAME>OFICINA CENTRAL</NAME>
+            <MEMO>TED recebida Oficina Central</MEMO>
+          </STMTTRN>
+          <STMTTRN>
+            <TRNTYPE>CREDIT</TRNTYPE>
+            <DTPOSTED>20260407</DTPOSTED>
+            <TRNAMT>974.60</TRNAMT>
+            <FITID>20260407001</FITID>
+            <NAME>ADQUIRENTE</NAME>
+            <MEMO>Liquidacao adquirente cartao 308</MEMO>
+          </STMTTRN>
+          <STMTTRN>
+            <TRNTYPE>CREDIT</TRNTYPE>
+            <DTPOSTED>20260409</DTPOSTED>
+            <TRNAMT>615.00</TRNAMT>
+            <FITID>20260409001</FITID>
+            <NAME>PAPELARIA HORIZONTE</NAME>
+            <MEMO>PIX recebido Papelaria Horizonte</MEMO>
+          </STMTTRN>
+          <STMTTRN>
+            <TRNTYPE>CREDIT</TRNTYPE>
+            <DTPOSTED>20260413</DTPOSTED>
+            <TRNAMT>500.00</TRNAMT>
+            <FITID>20260413001</FITID>
+            <NAME>DEPOSITO LOTE</NAME>
+            <MEMO>Deposito lote vendas</MEMO>
+          </STMTTRN>
+          <STMTTRN>
+            <TRNTYPE>CREDIT</TRNTYPE>
+            <DTPOSTED>20260414</DTPOSTED>
+            <TRNAMT>1890.00</TRNAMT>
+            <FITID>20260414001</FITID>
+            <NAME>CLINICA BEM ESTAR</NAME>
+            <MEMO>TED recebida Clinica Bem Estar</MEMO>
+          </STMTTRN>
+          <STMTTRN>
+            <TRNTYPE>CREDIT</TRNTYPE>
+            <DTPOSTED>20260417</DTPOSTED>
+            <TRNAMT>730.00</TRNAMT>
+            <FITID>20260417001</FITID>
+            <NAME>STUDIO NORTE</NAME>
+            <MEMO>PIX recebido Studio Norte</MEMO>
+          </STMTTRN>
+          <STMTTRN>
+            <TRNTYPE>CREDIT</TRNTYPE>
+            <DTPOSTED>20260420</DTPOSTED>
+            <TRNAMT>100.00</TRNAMT>
+            <FITID>20260420001</FITID>
+            <NAME>SERVICOS GRAFICOS</NAME>
+            <MEMO>PIX recebido servicos graficos</MEMO>
+          </STMTTRN>
+          <STMTTRN>
+            <TRNTYPE>FEE</TRNTYPE>
+            <DTPOSTED>20260427</DTPOSTED>
+            <TRNAMT>-39.90</TRNAMT>
+            <FITID>20260427001</FITID>
+            <NAME>TARIFA MANUTENCAO</NAME>
+            <MEMO>Tarifa manutencao conta</MEMO>
+          </STMTTRN>
+        </BANKTRANLIST>
+      </STMTRS>
+    </STMTTRNRS>
+  </BANKMSGSRSV1>
+</OFX>

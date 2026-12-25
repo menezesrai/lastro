@@ -6,6 +6,26 @@ Na prática, conciliação quebra fácil por causa das regras do dia a dia: um l
 
 Roda 100% offline usando apenas a biblioteca padrão do Python 3.11+ (zero dependências externas) e tem licença MIT.
 
+![Interface local do Lastro](docs/assets/lastro-ui.png)
+
+## Testar rápido com os exemplos
+
+A pasta `examples/` já traz um conjunto fictício pronto (`erp.csv`, `extrato.ofx` e `lastro.toml`) com recebimentos 1:1, venda no cartão com MDR atravessando feriado nacional, lote 2:1, um caso ambíguo para revisão e lançamentos órfãos.
+
+Pela interface web:
+
+```bash
+uv run lastro ui
+```
+
+Arraste `examples/erp.csv` e `examples/extrato.ofx`, importe `examples/lastro.toml` em `Configurações` e clique em `Conciliar`.
+
+Ou direto pelo terminal:
+
+```bash
+uv run lastro run --config examples/lastro.toml --left examples/erp.csv --right examples/extrato.ofx --html-out relatorio.html
+```
+
 ## Usar no navegador (`lastro ui`)
 
 Se você não quiser montar comandos no terminal, dá para usar a interface local direto no navegador:
