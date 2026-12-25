@@ -43,6 +43,8 @@ from lastro.domain.records import CanonicalRecord, Side
 from lastro.engine.exact import exact_pipeline
 from lastro.engine.global_pipeline import global_pipeline
 from lastro.engine.pipeline import ReconciliationPipeline
+from lastro.io.config_loader import RunFileConfig, SideFileConfig, load_run_config
+from lastro.io.csv_exporter import CsvExportOptions, CsvResultExporter
 from lastro.io.csv_loader import CsvColumnMapping, CsvLoadOptions, CsvRecordLoader
 from lastro.io.html_exporter import HtmlExportOptions, HtmlResultExporter
 from lastro.io.json_exporter import JsonResultExporter
@@ -50,6 +52,7 @@ from lastro.io.normalizer import DateFormatMode, DecimalConvention
 from lastro.io.ofx_loader import OfxLoadOptions, OfxRecordLoader
 from lastro.ports.ingestion import LoadOutput
 from lastro.security.paths import resolve_safe_path
+from lastro.security.redaction import redact_text
 
 EXIT_OK = 0
 EXIT_CONFIG_ERROR = 2
@@ -186,13 +189,6 @@ def _parse_fee_rule(spec: str) -> FeeRule:
         ) from exc
 
 
-def _optional_col(override: str | None, shared: str | None) -> str | None:
-    chosen = override if override is not None else shared
-    if chosen is None or chosen == "":
-        return None
-    return chosen
-
-
 def _resolve_input_format(path: Path, requested: str) -> str:
     if requested in {"csv", "ofx"}:
         return requested
@@ -240,6 +236,7 @@ def _load_side_csv(
     skip_rows: int,
     strict: bool,
     base_dir: Path | None,
+    ignore_description_patterns: tuple[str, ...] = (),
 ) -> LoadOutput:
     options = CsvLoadOptions(
         columns=columns,
@@ -253,6 +250,7 @@ def _load_side_csv(
         skip_rows=skip_rows,
         strict=strict,
         base_dir=base_dir,
+        ignore_description_patterns=ignore_description_patterns,
     )
     try:
         return CsvRecordLoader(options).load(path, side=side, config=config)
@@ -296,9 +294,10 @@ def _validate_output_paths(
     input_paths: Sequence[Path],
     json_out: Path | None,
     html_out: Path | None,
+    csv_out: Path | None = None,
     base_dir: Path | None,
     overwrite: bool,
-) -> tuple[Path | None, Path | None]:
+) -> tuple[Path | None, Path | None, Path | None]:
     """Resolve and pre-validate all output destinations before any write occurs."""
     resolved_inputs = [
         resolve_safe_path(in_path, base_dir=base_dir, allow_symlinks=False)
@@ -314,25 +313,37 @@ def _validate_output_paths(
         if html_out is not None
         else None
     )
+    resolved_csv = (
+        resolve_safe_path(csv_out, base_dir=base_dir, allow_symlinks=False)
+        if csv_out is not None
+        else None
+    )
 
-    if (
-        resolved_json is not None
-        and resolved_html is not None
-        and (
-            _paths_collide(resolved_json, resolved_html)
-            or any(_paths_collide(resolved_json, p) for p in resolved_html.parents)
-            or any(_paths_collide(resolved_html, p) for p in resolved_json.parents)
-        )
+    active_outputs: list[tuple[str, Path]] = []
+    for label, out_path in (
+        ("json_out", resolved_json),
+        ("html_out", resolved_html),
+        ("csv_out", resolved_csv),
     ):
-        raise InputSecurityError(
-            "Output paths collide; --json-out and --html-out must target distinct files",
-            code="OUTPUT_PATH_COLLISION",
-            safe_context={"collision": "output_output"},
-        )
+        if out_path is not None:
+            active_outputs.append((label, out_path))
 
-    for output_label, out_path in (("json_out", resolved_json), ("html_out", resolved_html)):
-        if out_path is None:
-            continue
+    for i in range(len(active_outputs)):
+        _, path_a = active_outputs[i]
+        for j in range(i + 1, len(active_outputs)):
+            _, path_b = active_outputs[j]
+            if (
+                _paths_collide(path_a, path_b)
+                or any(_paths_collide(path_a, p) for p in path_b.parents)
+                or any(_paths_collide(path_b, p) for p in path_a.parents)
+            ):
+                raise InputSecurityError(
+                    "Output paths collide; output files must target distinct paths",
+                    code="OUTPUT_PATH_COLLISION",
+                    safe_context={"collision": "output_output"},
+                )
+
+    for output_label, out_path in active_outputs:
         for in_path in resolved_inputs:
             if _paths_collide(out_path, in_path):
                 raise InputSecurityError(
@@ -368,7 +379,7 @@ def _validate_output_paths(
                     )
                 break
 
-    return resolved_json, resolved_html
+    return resolved_json, resolved_html, resolved_csv
 
 
 def _export_artifacts(
@@ -377,22 +388,34 @@ def _export_artifacts(
     input_paths: Sequence[Path] = (),
     json_out: Path | None,
     html_out: Path | None,
+    csv_out: Path | None = None,
     overwrite: bool,
     base_dir: Path | None,
     redact_html_pii: bool,
+    redact_csv_pii: bool = True,
+    csv_delimiter: str = ";",
     html_title: str,
     records: Sequence[CanonicalRecord] | None = None,
     trusted_record_ids: frozenset[str] = frozenset(),
-) -> tuple[Path | None, Path | None]:
+) -> tuple[Path | None, Path | None, Path | None]:
+    csv_options = CsvExportOptions(
+        delimiter=csv_delimiter,
+        overwrite=overwrite,
+        base_dir=base_dir,
+        redact_pii=redact_csv_pii,
+        trusted_record_ids=trusted_record_ids,
+    )
     _validate_output_paths(
         input_paths=input_paths,
         json_out=json_out,
         html_out=html_out,
+        csv_out=csv_out,
         base_dir=base_dir,
         overwrite=overwrite,
     )
     written_json: Path | None = None
     written_html: Path | None = None
+    written_csv: Path | None = None
     if json_out is not None:
         written_json = JsonResultExporter(base_dir=base_dir).export(
             result, json_out, overwrite=overwrite
@@ -408,99 +431,382 @@ def _export_artifacts(
         written_html = HtmlResultExporter(html_options).export(
             result, html_out, overwrite=overwrite, records=records
         )
-    return written_json, written_html
+    if csv_out is not None:
+        written_csv = CsvResultExporter(csv_options).export(
+            result, csv_out, overwrite=overwrite, records=records
+        )
+    return written_json, written_html, written_csv
+
+
+def _resolve_str(
+    args: argparse.Namespace,
+    attr: str,
+    toml_val: str | None,
+    default: str,
+) -> str:
+    cli_val: object = getattr(args, attr, None)
+    if isinstance(cli_val, str):
+        return cli_val
+    if toml_val is not None:
+        return toml_val
+    return default
+
+
+def _resolve_int(
+    args: argparse.Namespace,
+    attr: str,
+    toml_val: int | None,
+    default: int,
+) -> int:
+    cli_val: object = getattr(args, attr, None)
+    if isinstance(cli_val, int) and not isinstance(cli_val, bool):
+        return cli_val
+    if toml_val is not None:
+        return toml_val
+    return default
+
+
+def _resolve_bool_flag(
+    args: argparse.Namespace,
+    attr: str,
+    toml_val: bool | None,
+    default: bool,
+) -> bool:
+    cli_val: object = getattr(args, attr, None)
+    if isinstance(cli_val, bool):
+        return cli_val
+    if toml_val is not None:
+        return toml_val
+    return default
+
+
+def _resolve_side_str(
+    args: argparse.Namespace,
+    side_attr: str,
+    shared_attr: str,
+    toml_val: str | None,
+    default: str,
+) -> str:
+    side_val: object = getattr(args, side_attr, None)
+    if isinstance(side_val, str):
+        return side_val
+    shared_val: object = getattr(args, shared_attr, None)
+    if isinstance(shared_val, str):
+        return shared_val
+    if toml_val is not None:
+        return toml_val
+    return default
+
+
+def _resolve_side_opt_str(
+    args: argparse.Namespace,
+    side_attr: str,
+    shared_attr: str,
+    toml_val: str | None,
+) -> str | None:
+    side_val: object = getattr(args, side_attr, None)
+    if isinstance(side_val, str):
+        return side_val or None
+    shared_val: object = getattr(args, shared_attr, None)
+    if isinstance(shared_val, str):
+        return shared_val or None
+    if toml_val is not None:
+        return toml_val or None
+    return None
+
+
+def _resolve_side_int(
+    args: argparse.Namespace,
+    side_attr: str,
+    shared_attr: str,
+    toml_val: int | None,
+    default: int,
+) -> int:
+    side_val: object = getattr(args, side_attr, None)
+    if isinstance(side_val, int) and not isinstance(side_val, bool):
+        return side_val
+    shared_val: object = getattr(args, shared_attr, None)
+    if isinstance(shared_val, int) and not isinstance(shared_val, bool):
+        return shared_val
+    if toml_val is not None:
+        return toml_val
+    return default
+
+
+def _resolve_side_desc(
+    args: argparse.Namespace,
+    side_attr: str,
+    shared_attr: str,
+    toml_val: str | None,
+) -> tuple[str | None, bool]:
+    side_val: object = getattr(args, side_attr, None)
+    if isinstance(side_val, str):
+        return (side_val or None), True
+    shared_val: object = getattr(args, shared_attr, None)
+    if isinstance(shared_val, str):
+        return (shared_val or None), True
+    if toml_val is not None:
+        return (toml_val or None), True
+    return "description", False
+
+
+def _resolve_side_amount_columns(
+    args: argparse.Namespace,
+    *,
+    side_prefix: str,
+    toml_side: SideFileConfig,
+) -> tuple[str | None, str | None, str | None]:
+    side_amount: object = getattr(args, f"{side_prefix}_amount_col", None)
+    side_credit: object = getattr(args, f"{side_prefix}_credit_col", None)
+    side_debit: object = getattr(args, f"{side_prefix}_debit_col", None)
+    if (
+        isinstance(side_amount, str)
+        or isinstance(side_credit, str)
+        or isinstance(side_debit, str)
+    ):
+        return (
+            side_amount if isinstance(side_amount, str) else None,
+            side_credit if isinstance(side_credit, str) else None,
+            side_debit if isinstance(side_debit, str) else None,
+        )
+
+    shared_amount: object = getattr(args, "amount_col", None)
+    shared_credit: object = getattr(args, "credit_col", None)
+    shared_debit: object = getattr(args, "debit_col", None)
+    if (
+        isinstance(shared_amount, str)
+        or isinstance(shared_credit, str)
+        or isinstance(shared_debit, str)
+    ):
+        return (
+            shared_amount if isinstance(shared_amount, str) else None,
+            shared_credit if isinstance(shared_credit, str) else None,
+            shared_debit if isinstance(shared_debit, str) else None,
+        )
+
+    if (
+        toml_side.amount_col is not None
+        or toml_side.credit_col is not None
+        or toml_side.debit_col is not None
+    ):
+        return toml_side.amount_col, toml_side.credit_col, toml_side.debit_col
+
+    return "amount", None, None
+
+
+def _resolve_side_ignore_patterns(
+    args: argparse.Namespace,
+    side_attr: str,
+    shared_attr: str,
+    toml_val: tuple[str, ...] | None,
+) -> tuple[str, ...]:
+    side_val: object = getattr(args, side_attr, None)
+    if isinstance(side_val, list):
+        return tuple(str(item) for item in side_val)
+    shared_val: object = getattr(args, shared_attr, None)
+    if isinstance(shared_val, list):
+        return tuple(str(item) for item in shared_val)
+    if toml_val is not None:
+        return toml_val
+    return ()
 
 
 def _handle_run(args: argparse.Namespace) -> int:
-    currency = _parse_currency(args.currency)
-    fee_rules = tuple(_parse_fee_rule(spec) for spec in (args.fee_rule or ()))
+    config_path: Path | None = args.config
+    toml_cfg = (
+        load_run_config(config_path, base_dir=args.base_dir)
+        if config_path is not None
+        else RunFileConfig()
+    )
+
+    cli_currency: object = getattr(args, "currency", None)
+    if isinstance(cli_currency, str):
+        currency = _parse_currency(cli_currency)
+    elif toml_cfg.currency is not None:
+        currency = toml_cfg.currency
+    else:
+        currency = _parse_currency("BRL")
+
+    cli_fee_rules: object = getattr(args, "fee_rule", None)
+    if isinstance(cli_fee_rules, list):
+        fee_rules = tuple(_parse_fee_rule(str(spec)) for spec in cli_fee_rules)
+    elif toml_cfg.fee_rules is not None:
+        fee_rules = toml_cfg.fee_rules
+    else:
+        fee_rules = ()
+
+    engine_name = _resolve_str(args, "engine", toml_cfg.engine, "global")
+    timezone_name = _resolve_str(args, "timezone", toml_cfg.timezone, "UTC")
+    days_before = _resolve_int(args, "days_before", toml_cfg.days_before, 1)
+    days_after = _resolve_int(args, "days_after", toml_cfg.days_after, 3)
+    calendar_mode = _resolve_str(args, "calendar_mode", toml_cfg.calendar_mode, "calendar")
+    max_residual_minor = _resolve_int(
+        args, "max_residual_minor", toml_cfg.max_residual_minor, 0
+    )
+    tie_epsilon = _resolve_int(args, "tie_epsilon", toml_cfg.tie_epsilon, 0)
+    max_group_size = _resolve_int(args, "max_group_size", toml_cfg.max_group_size, 6)
+    max_component_size = _resolve_int(
+        args, "max_component_size", toml_cfg.max_component_size, 128
+    )
+    max_search_nodes = _resolve_int(args, "max_search_nodes", toml_cfg.max_search_nodes, 50_000)
+    component_timeout_ms = _resolve_int(
+        args, "component_timeout_ms", toml_cfg.component_timeout_ms, 2_000
+    )
+    rounding = _resolve_str(args, "rounding", toml_cfg.rounding, "half_up")
+    fee_order = _resolve_str(args, "fee_order", toml_cfg.fee_order, "before_sum")
+    seed = _resolve_int(args, "seed", toml_cfg.seed, 0)
+
+    permissive = _resolve_bool_flag(args, "permissive", toml_cfg.permissive, False)
+    no_ofx_fitid_key = _resolve_bool_flag(
+        args, "no_ofx_fitid_key", toml_cfg.no_ofx_fitid_key, False
+    )
+    allow_naive_timestamps = _resolve_bool_flag(
+        args, "allow_naive_timestamps", toml_cfg.allow_naive_timestamps, False
+    )
+    overwrite = _resolve_bool_flag(args, "overwrite", toml_cfg.overwrite, False)
+
+    redact_html = True if toml_cfg.redact_html is None else toml_cfg.redact_html
+    if getattr(args, "no_redact_html", False):
+        redact_html = False
+
+    redact_csv = True if toml_cfg.redact_csv is None else toml_cfg.redact_csv
+    if getattr(args, "no_redact_csv", False):
+        redact_csv = False
+
+    raw_csv_delim = _resolve_str(args, "csv_delimiter", toml_cfg.csv_delimiter, ";")
+    csv_delimiter = _parse_delimiter(raw_csv_delim)
+    if csv_delimiter is None:
+        csv_delimiter = ";"
 
     config = ReconciliationConfig(
         window=DateWindowPolicy(
-            days_before=args.days_before,
-            days_after=args.days_after,
-            calendar_mode=_CALENDAR_MODE_MAP[args.calendar_mode],
-            timezone_name=args.timezone,
+            days_before=days_before,
+            days_after=days_after,
+            calendar_mode=_CALENDAR_MODE_MAP[calendar_mode],
+            timezone_name=timezone_name,
         ),
         tolerance=TolerancePolicy(
-            max_residual_minor=args.max_residual_minor,
-            tie_epsilon=args.tie_epsilon,
+            max_residual_minor=max_residual_minor,
+            tie_epsilon=tie_epsilon,
         ),
         budgets=ResourceBudgets(
-            max_group_size=args.max_group_size,
-            max_component_size=args.max_component_size,
-            max_search_nodes=args.max_search_nodes,
-            component_timeout_ms=args.component_timeout_ms,
+            max_group_size=max_group_size,
+            max_component_size=max_component_size,
+            max_search_nodes=max_search_nodes,
+            component_timeout_ms=component_timeout_ms,
         ),
-        rounding_mode=_ROUNDING_MAP[args.rounding],
-        fee_calculation_order=_FEE_ORDER_MAP[args.fee_order],
+        rounding_mode=_ROUNDING_MAP[rounding],
+        fee_calculation_order=_FEE_ORDER_MAP[fee_order],
         fee_rules=fee_rules,
-        seed=args.seed,
+        seed=seed,
     )
 
-    left_desc_explicit = args.left_desc_col is not None or args.desc_col is not None
-    right_desc_explicit = args.right_desc_col is not None or args.desc_col is not None
-
-    left_desc = _optional_col(
-        args.left_desc_col, args.desc_col if args.desc_col is not None else "description"
+    left_desc, left_desc_explicit = _resolve_side_desc(
+        args, "left_desc_col", "desc_col", toml_cfg.left.desc_col
     )
-    right_desc = _optional_col(
-        args.right_desc_col, args.desc_col if args.desc_col is not None else "description"
+    right_desc, right_desc_explicit = _resolve_side_desc(
+        args, "right_desc_col", "desc_col", toml_cfg.right.desc_col
+    )
+
+    left_amount, left_credit, left_debit = _resolve_side_amount_columns(
+        args, side_prefix="left", toml_side=toml_cfg.left
+    )
+    right_amount, right_credit, right_debit = _resolve_side_amount_columns(
+        args, side_prefix="right", toml_side=toml_cfg.right
     )
 
     left_columns = CsvColumnMapping(
-        booking_date=args.left_date_col or args.date_col,
-        amount=args.left_amount_col or args.amount_col,
+        booking_date=_resolve_side_str(
+            args, "left_date_col", "date_col", toml_cfg.left.date_col, "date"
+        ),
+        amount=left_amount,
+        credit_column=left_credit,
+        debit_column=left_debit,
         description=left_desc,
-        currency=_optional_col(args.left_currency_col, args.currency_col),
-        strong_key=_optional_col(args.left_strong_key_col, args.strong_key_col),
-        counterparty=_optional_col(args.left_counterparty_col, args.counterparty_col),
-        value_date=_optional_col(args.left_value_date_col, args.value_date_col),
+        currency=_resolve_side_opt_str(
+            args, "left_currency_col", "currency_col", toml_cfg.left.currency_col
+        ),
+        strong_key=_resolve_side_opt_str(
+            args, "left_strong_key_col", "strong_key_col", toml_cfg.left.strong_key_col
+        ),
+        counterparty=_resolve_side_opt_str(
+            args, "left_counterparty_col", "counterparty_col", toml_cfg.left.counterparty_col
+        ),
+        value_date=_resolve_side_opt_str(
+            args, "left_value_date_col", "value_date_col", toml_cfg.left.value_date_col
+        ),
     )
     right_columns = CsvColumnMapping(
-        booking_date=args.right_date_col or args.date_col,
-        amount=args.right_amount_col or args.amount_col,
+        booking_date=_resolve_side_str(
+            args, "right_date_col", "date_col", toml_cfg.right.date_col, "date"
+        ),
+        amount=right_amount,
+        credit_column=right_credit,
+        debit_column=right_debit,
         description=right_desc,
-        currency=_optional_col(args.right_currency_col, args.currency_col),
-        strong_key=_optional_col(args.right_strong_key_col, args.strong_key_col),
-        counterparty=_optional_col(args.right_counterparty_col, args.counterparty_col),
-        value_date=_optional_col(args.right_value_date_col, args.value_date_col),
+        currency=_resolve_side_opt_str(
+            args, "right_currency_col", "currency_col", toml_cfg.right.currency_col
+        ),
+        strong_key=_resolve_side_opt_str(
+            args, "right_strong_key_col", "strong_key_col", toml_cfg.right.strong_key_col
+        ),
+        counterparty=_resolve_side_opt_str(
+            args, "right_counterparty_col", "counterparty_col", toml_cfg.right.counterparty_col
+        ),
+        value_date=_resolve_side_opt_str(
+            args, "right_value_date_col", "value_date_col", toml_cfg.right.value_date_col
+        ),
     )
 
-    shared_dec = _DECIMAL_CONVENTION_MAP[args.decimal_convention]
-    shared_date = _DATE_FORMAT_MAP[args.date_format]
-    left_dec = (
-        _DECIMAL_CONVENTION_MAP[args.left_decimal_convention]
-        if args.left_decimal_convention is not None
-        else shared_dec
-    )
-    right_dec = (
-        _DECIMAL_CONVENTION_MAP[args.right_decimal_convention]
-        if args.right_decimal_convention is not None
-        else shared_dec
-    )
-    left_date_fmt = (
-        _DATE_FORMAT_MAP[args.left_date_format]
-        if args.left_date_format is not None
-        else shared_date
-    )
-    right_date_fmt = (
-        _DATE_FORMAT_MAP[args.right_date_format]
-        if args.right_date_format is not None
-        else shared_date
-    )
+    left_dec = _DECIMAL_CONVENTION_MAP[
+        _resolve_side_str(
+            args,
+            "left_decimal_convention",
+            "decimal_convention",
+            toml_cfg.left.decimal_convention,
+            "auto",
+        )
+    ]
+    right_dec = _DECIMAL_CONVENTION_MAP[
+        _resolve_side_str(
+            args,
+            "right_decimal_convention",
+            "decimal_convention",
+            toml_cfg.right.decimal_convention,
+            "auto",
+        )
+    ]
+    left_date_fmt = _DATE_FORMAT_MAP[
+        _resolve_side_str(
+            args, "left_date_format", "date_format", toml_cfg.left.date_format, "auto"
+        )
+    ]
+    right_date_fmt = _DATE_FORMAT_MAP[
+        _resolve_side_str(
+            args, "right_date_format", "date_format", toml_cfg.right.date_format, "auto"
+        )
+    ]
     left_delim = _parse_delimiter(
-        args.left_delimiter if args.left_delimiter is not None else args.delimiter
+        _resolve_side_opt_str(args, "left_delimiter", "delimiter", toml_cfg.left.delimiter)
     )
     right_delim = _parse_delimiter(
-        args.right_delimiter if args.right_delimiter is not None else args.delimiter
+        _resolve_side_opt_str(args, "right_delimiter", "delimiter", toml_cfg.right.delimiter)
     )
 
-    strict_mode = not args.permissive
-    use_fitid_as_strong_key = not args.no_ofx_fitid_key
-    left_skip_rows = args.left_skip_rows if args.left_skip_rows is not None else args.skip_rows
-    right_skip_rows = args.right_skip_rows if args.right_skip_rows is not None else args.skip_rows
-    for skip_val in (args.skip_rows, left_skip_rows, right_skip_rows):
+    strict_mode = not permissive
+    use_fitid_as_strong_key = not no_ofx_fitid_key
+
+    raw_shared_skip: object = getattr(args, "skip_rows", None)
+    left_skip_rows = _resolve_side_int(
+        args, "left_skip_rows", "skip_rows", toml_cfg.left.skip_rows, 0
+    )
+    right_skip_rows = _resolve_side_int(
+        args, "right_skip_rows", "skip_rows", toml_cfg.right.skip_rows, 0
+    )
+    skip_checks: list[object] = [left_skip_rows, right_skip_rows]
+    if raw_shared_skip is not None:
+        skip_checks.append(raw_shared_skip)
+    for skip_val in skip_checks:
         if isinstance(skip_val, bool) or not isinstance(skip_val, int) or skip_val < 0:
             raise ConfigurationError(
                 "skip_rows must be a non-negative integer",
@@ -508,12 +814,32 @@ def _handle_run(args: argparse.Namespace) -> int:
                 safe_context={"field": "skip_rows"},
             )
 
-    left_encoding = args.left_encoding if args.left_encoding is not None else args.encoding
-    right_encoding = args.right_encoding if args.right_encoding is not None else args.encoding
+    left_encoding = _resolve_side_opt_str(
+        args, "left_encoding", "encoding", toml_cfg.left.encoding
+    )
+    right_encoding = _resolve_side_opt_str(
+        args, "right_encoding", "encoding", toml_cfg.right.encoding
+    )
     left_csv_encoding = left_encoding if left_encoding is not None else "utf-8-sig"
     right_csv_encoding = right_encoding if right_encoding is not None else "utf-8-sig"
-    left_format = _resolve_input_format(args.left, args.left_format)
-    right_format = _resolve_input_format(args.right, args.right_format)
+
+    left_format_req = _resolve_str(args, "left_format", toml_cfg.left.format, "auto")
+    right_format_req = _resolve_str(args, "right_format", toml_cfg.right.format, "auto")
+    left_format = _resolve_input_format(args.left, left_format_req)
+    right_format = _resolve_input_format(args.right, right_format_req)
+
+    left_ignore_patterns = _resolve_side_ignore_patterns(
+        args,
+        "left_ignore_desc",
+        "ignore_desc",
+        toml_cfg.left.ignore_description_patterns,
+    )
+    right_ignore_patterns = _resolve_side_ignore_patterns(
+        args,
+        "right_ignore_desc",
+        "ignore_desc",
+        toml_cfg.right.ignore_description_patterns,
+    )
 
     if left_format == "ofx":
         left_load = _load_side_ofx(
@@ -536,13 +862,14 @@ def _handle_run(args: argparse.Namespace) -> int:
             default_currency=currency,
             decimal_convention=left_dec,
             date_mode=left_date_fmt,
-            allow_naive_timestamps=args.allow_naive_timestamps,
-            timezone_name=args.timezone,
+            allow_naive_timestamps=allow_naive_timestamps,
+            timezone_name=timezone_name,
             delimiter=left_delim,
             encoding=left_csv_encoding,
             skip_rows=left_skip_rows,
             strict=strict_mode,
             base_dir=args.base_dir,
+            ignore_description_patterns=left_ignore_patterns,
         )
 
     if right_format == "ofx":
@@ -566,16 +893,17 @@ def _handle_run(args: argparse.Namespace) -> int:
             default_currency=currency,
             decimal_convention=right_dec,
             date_mode=right_date_fmt,
-            allow_naive_timestamps=args.allow_naive_timestamps,
-            timezone_name=args.timezone,
+            allow_naive_timestamps=allow_naive_timestamps,
+            timezone_name=timezone_name,
             delimiter=right_delim,
             encoding=right_csv_encoding,
             skip_rows=right_skip_rows,
             strict=strict_mode,
             base_dir=args.base_dir,
+            ignore_description_patterns=right_ignore_patterns,
         )
 
-    pipeline = _select_pipeline(args.engine)
+    pipeline = _select_pipeline(engine_name)
     quarantined = (*left_load.quarantined, *right_load.quarantined)
     result = pipeline.run(
         left_load.records,
@@ -593,14 +921,22 @@ def _handle_run(args: argparse.Namespace) -> int:
         trusted_ids_list.extend(rec.record_id for rec in right_load.records)
     trusted_record_ids = frozenset(trusted_ids_list)
     all_records = (*left_load.records, *right_load.records)
-    written_json, written_html = _export_artifacts(
+    input_paths: tuple[Path, ...] = (
+        (args.left, args.right, config_path)
+        if config_path is not None
+        else (args.left, args.right)
+    )
+    written_json, written_html, written_csv = _export_artifacts(
         result,
-        input_paths=(args.left, args.right),
+        input_paths=input_paths,
         json_out=args.json_out,
         html_out=args.html_out,
-        overwrite=args.overwrite,
+        csv_out=args.csv_out,
+        overwrite=overwrite,
         base_dir=args.base_dir,
-        redact_html_pii=not args.no_redact_html,
+        redact_html_pii=redact_html,
+        redact_csv_pii=redact_csv,
+        csv_delimiter=csv_delimiter,
         html_title="Lastro — Relatório de Conciliação",
         records=all_records,
         trusted_record_ids=trusted_record_ids,
@@ -608,7 +944,7 @@ def _handle_run(args: argparse.Namespace) -> int:
 
     metrics = result.metrics
     lines = [
-        f"Lastro ({args.engine}) | seed={result.audit.seed} | "
+        f"Lastro ({engine_name}) | seed={result.audit.seed} | "
         f"config={result.audit.config_fingerprint[:12]}",
         f"  Confirmados : {metrics.confirmed_groups} grupo(s) "
         f"(E={metrics.left_confirmed}, D={metrics.right_confirmed})",
@@ -618,6 +954,12 @@ def _handle_run(args: argparse.Namespace) -> int:
         f"(E={metrics.left_unmatched}, D={metrics.right_unmatched})",
         f"  Quarentena  : {metrics.quarantined_total} linha(s)",
     ]
+    total_ignored = left_load.ignored_rows + right_load.ignored_rows
+    if total_ignored > 0:
+        lines.append(
+            f"  linhas ignoradas (filtro): {total_ignored} "
+            f"(E={left_load.ignored_rows}, D={right_load.ignored_rows})"
+        )
     if metrics.quarantined_total > 0:
         lines.append(
             f"AVISO: resultado parcial — {metrics.quarantined_total} linha(s) em quarentena."
@@ -626,6 +968,8 @@ def _handle_run(args: argparse.Namespace) -> int:
         lines.append("  json_output : written")
     if written_html is not None:
         lines.append("  html_output : written")
+    if written_csv is not None:
+        lines.append("  csv_output: written")
 
     sys.stdout.write("\n".join(lines) + "\n")
     return EXIT_OK
@@ -812,7 +1156,7 @@ def _handle_bench(args: argparse.Namespace) -> int:
         output_lines.append(" | ".join(row[i].ljust(widths[i]) for i in range(len(headers))))
 
     if export_result is not None and (args.json_out is not None or args.html_out is not None):
-        written_json, written_html = _export_artifacts(
+        written_json, written_html, _ = _export_artifacts(
             export_result,
             json_out=args.json_out,
             html_out=args.html_out,
@@ -837,7 +1181,9 @@ _ALLOWED_CANONICAL_ROLES: frozenset[str] = frozenset(
         "amount",
         "booking_date",
         "counterparty",
+        "credit_column",
         "currency",
+        "debit_column",
         "description",
         "record_id",
         "strong_key",
@@ -852,40 +1198,72 @@ _CLI_EXAMPLES = (
 )
 
 
+def _extract_safe_field_label(err: LastroError, *, has_input_location: bool) -> str | None:
+    raw_field = err.safe_context.get("field_name")
+    if raw_field is None and has_input_location:
+        raw_field = err.safe_context.get("field")
+    if not isinstance(raw_field, str):
+        return None
+    cleaned = redact_text(raw_field, max_len=64)
+    return cleaned or None
+
+
 def _format_lastro_error(err: LastroError) -> str:
     """Format a safe user-facing CLI error line without leaking raw inputs or PII."""
     base = f"[{err.code}] {err.message}"
-    if err.code == "AMBIGUOUS_DATE_FORMAT":
-        raw_side = err.safe_context.get("side")
-        side_prefix = ""
-        if isinstance(raw_side, str):
-            side_lower = raw_side.lower()
-            if side_lower in {"left", "right"}:
-                side_prefix = f"lado={side_lower}; "
-        return (
-            f"{base} ({side_prefix}"
-            "use --date-format br|us ou --left-date-format/--right-date-format)"
-        )
 
-    if err.code != "MISSING_REQUIRED_COLUMNS":
-        return base
-
-    details: list[str] = []
     raw_side = err.safe_context.get("side")
+    side_label: str | None = None
     if isinstance(raw_side, str):
         side_lower = raw_side.lower()
         if side_lower in {"left", "right"}:
-            details.append(f"lado={side_lower}")
+            side_label = side_lower
 
-    raw_roles = err.safe_context.get("missing_roles")
-    if isinstance(raw_roles, str):
-        safe_roles = [
-            role
-            for role in (token.strip() for token in raw_roles.split(","))
-            if role in _ALLOWED_CANONICAL_ROLES
-        ]
-        if safe_roles:
-            details.append(f"campos={', '.join(safe_roles)}")
+    raw_row = err.safe_context.get("row_number")
+    row_number: int | None = None
+    if isinstance(raw_row, int) and not isinstance(raw_row, bool) and raw_row >= 1:
+        row_number = raw_row
+
+    has_input_location = side_label is not None or row_number is not None
+    field_label = _extract_safe_field_label(err, has_input_location=has_input_location)
+
+    if err.code == "AMBIGUOUS_DATE_FORMAT":
+        details: list[str] = []
+        if side_label is not None:
+            details.append(f"lado={side_label}")
+        if row_number is not None:
+            details.append(f"linha={row_number}")
+        if field_label is not None:
+            details.append(f"campo={field_label}")
+        details.append("use --date-format br|us ou --left-date-format/--right-date-format")
+        return f"{base} ({'; '.join(details)})"
+
+    if err.code == "MISSING_REQUIRED_COLUMNS":
+        details = []
+        if side_label is not None:
+            details.append(f"lado={side_label}")
+
+        raw_roles = err.safe_context.get("missing_roles")
+        if isinstance(raw_roles, str):
+            safe_roles = [
+                role
+                for role in (token.strip() for token in raw_roles.split(","))
+                if role in _ALLOWED_CANONICAL_ROLES
+            ]
+            if safe_roles:
+                details.append(f"campos={', '.join(safe_roles)}")
+
+        if details:
+            return f"{base} ({'; '.join(details)})"
+        return base
+
+    details = []
+    if side_label is not None:
+        details.append(f"lado={side_label}")
+    if row_number is not None:
+        details.append(f"linha={row_number}")
+    if field_label is not None:
+        details.append(f"campo={field_label}")
 
     if details:
         return f"{base} ({'; '.join(details)})"
@@ -914,7 +1292,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     run_parser = subparsers.add_parser(
         "run",
-        help="Executa a conciliação entre dois arquivos CSV/OFX e exporta JSON/HTML.",
+        help="Executa a conciliação entre dois arquivos CSV/OFX e exporta JSON/HTML/CSV.",
         description=(
             "Concilia dois arquivos CSV/OFX com regras explícitas de janela, taxas e lotes.\n"
             "Referência de janela: data_right - data_left em [-days-before, +days-after] "
@@ -942,164 +1320,213 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     input_group.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Arquivo TOML de configuração (ex.: lastro.toml). Flags da CLI têm precedência.",
+    )
+    input_group.add_argument(
         "--left-format",
         choices=("auto", "csv", "ofx"),
-        default="auto",
+        default=argparse.SUPPRESS,
         help="Formato do lado esquerdo: auto (.ofx/.qfx -> OFX, demais -> CSV), csv ou ofx.",
     )
     input_group.add_argument(
         "--right-format",
         choices=("auto", "csv", "ofx"),
-        default="auto",
+        default=argparse.SUPPRESS,
         help="Formato do lado direito: auto (.ofx/.qfx -> OFX, demais -> CSV), csv ou ofx.",
     )
     input_group.add_argument(
         "--no-ofx-fitid-key",
         action="store_true",
-        default=False,
+        default=argparse.SUPPRESS,
         help="Não promove <FITID> de arquivos OFX para chave forte.",
     )
 
     columns_group = run_parser.add_argument_group("Colunas CSV")
-    columns_group.add_argument("--date-col", default="date", help="Coluna de data (padrão: date).")
     columns_group.add_argument(
-        "--amount-col", default="amount", help="Coluna de valor (padrão: amount)."
+        "--date-col", default=argparse.SUPPRESS, help="Coluna de data (padrão: date)."
+    )
+    columns_group.add_argument(
+        "--amount-col", default=argparse.SUPPRESS, help="Coluna de valor (padrão: amount)."
+    )
+    columns_group.add_argument(
+        "--credit-col",
+        default=argparse.SUPPRESS,
+        help="Coluna de crédito (usar junto com --debit-col no lugar de --amount-col).",
+    )
+    columns_group.add_argument(
+        "--debit-col",
+        default=argparse.SUPPRESS,
+        help="Coluna de débito (usar junto com --credit-col no lugar de --amount-col).",
     )
     columns_group.add_argument(
         "--desc-col",
-        default=None,
+        default=argparse.SUPPRESS,
         help="Coluna de descrição (padrão: description, se presente; '' desativa).",
     )
-    columns_group.add_argument("--currency-col", default=None, help="Coluna opcional de moeda.")
     columns_group.add_argument(
-        "--strong-key-col", default=None, help="Coluna opcional de chave forte."
+        "--currency-col", default=argparse.SUPPRESS, help="Coluna opcional de moeda."
     )
     columns_group.add_argument(
-        "--counterparty-col", default=None, help="Coluna opcional de contraparte."
+        "--strong-key-col", default=argparse.SUPPRESS, help="Coluna opcional de chave forte."
     )
     columns_group.add_argument(
-        "--value-date-col", default=None, help="Coluna opcional de data-valor."
+        "--counterparty-col", default=argparse.SUPPRESS, help="Coluna opcional de contraparte."
+    )
+    columns_group.add_argument(
+        "--value-date-col", default=argparse.SUPPRESS, help="Coluna opcional de data-valor."
     )
 
     for side_prefix, side_label in (("left", "esquerdo"), ("right", "direito")):
         columns_group.add_argument(
             f"--{side_prefix}-date-col",
-            default=None,
+            default=argparse.SUPPRESS,
             help=f"Override da coluna de data do lado {side_label}.",
         )
         columns_group.add_argument(
             f"--{side_prefix}-amount-col",
-            default=None,
+            default=argparse.SUPPRESS,
             help=f"Override da coluna de valor do lado {side_label}.",
         )
         columns_group.add_argument(
+            f"--{side_prefix}-credit-col",
+            default=argparse.SUPPRESS,
+            help=f"Override da coluna de crédito do lado {side_label}.",
+        )
+        columns_group.add_argument(
+            f"--{side_prefix}-debit-col",
+            default=argparse.SUPPRESS,
+            help=f"Override da coluna de débito do lado {side_label}.",
+        )
+        columns_group.add_argument(
             f"--{side_prefix}-desc-col",
-            default=None,
+            default=argparse.SUPPRESS,
             help=f"Override da coluna de descrição do lado {side_label}.",
         )
         columns_group.add_argument(
             f"--{side_prefix}-currency-col",
-            default=None,
+            default=argparse.SUPPRESS,
             help=f"Override da coluna de moeda do lado {side_label}.",
         )
         columns_group.add_argument(
             f"--{side_prefix}-strong-key-col",
-            default=None,
+            default=argparse.SUPPRESS,
             help=f"Override da coluna de chave forte do lado {side_label}.",
         )
         columns_group.add_argument(
             f"--{side_prefix}-counterparty-col",
-            default=None,
+            default=argparse.SUPPRESS,
             help=f"Override da coluna de contraparte do lado {side_label}.",
         )
         columns_group.add_argument(
             f"--{side_prefix}-value-date-col",
-            default=None,
+            default=argparse.SUPPRESS,
             help=f"Override da coluna de data-valor do lado {side_label}.",
         )
 
     csv_format_group = run_parser.add_argument_group("Formato CSV")
-    csv_format_group.add_argument("--currency", default="BRL", help="Moeda padrão ISO 4217 (BRL).")
+    csv_format_group.add_argument(
+        "--currency", default=argparse.SUPPRESS, help="Moeda padrão ISO 4217 (BRL)."
+    )
     csv_format_group.add_argument(
         "--decimal-convention",
         choices=("auto", "br", "us", "iso"),
-        default="auto",
+        default=argparse.SUPPRESS,
         help="Convenção decimal dos valores (padrão: auto).",
     )
     csv_format_group.add_argument(
         "--date-format",
         choices=("auto", "iso", "br", "us"),
-        default="auto",
+        default=argparse.SUPPRESS,
         help="Formato de data dos CSVs (padrão: auto).",
     )
-    csv_format_group.add_argument("--delimiter", default=None, help="Delimitador CSV opcional.")
+    csv_format_group.add_argument(
+        "--delimiter", default=argparse.SUPPRESS, help="Delimitador CSV opcional."
+    )
     csv_format_group.add_argument(
         "--encoding",
-        default=None,
+        default=argparse.SUPPRESS,
         help="Encoding de leitura (padrão: utf-8-sig para CSV; autodetectado para OFX).",
     )
     csv_format_group.add_argument(
         "--skip-rows",
         type=int,
-        default=0,
+        default=argparse.SUPPRESS,
         help="Linhas iniciais a ignorar antes do cabeçalho CSV (padrão: 0).",
+    )
+    csv_format_group.add_argument(
+        "--ignore-desc",
+        action="append",
+        default=argparse.SUPPRESS,
+        help=(
+            "Padrão de descrição para ignorar linhas não-transacionais/saldo "
+            "(repetível; ex.: --ignore-desc 'saldo anterior')."
+        ),
     )
     csv_format_group.add_argument(
         "--allow-naive-timestamps",
         action="store_true",
-        default=False,
+        default=argparse.SUPPRESS,
         help="Aceita timestamps ISO sem fuso explícito em CSVs (desligado por padrão).",
     )
     csv_format_group.add_argument(
         "--permissive",
         action="store_true",
-        default=False,
+        default=argparse.SUPPRESS,
         help="Desliga modo strict e isola linhas inválidas em quarentena.",
     )
     for side_prefix, side_label in (("left", "esquerdo"), ("right", "direito")):
         csv_format_group.add_argument(
             f"--{side_prefix}-decimal-convention",
             choices=("auto", "br", "us", "iso"),
-            default=None,
+            default=argparse.SUPPRESS,
             help=f"Override da convenção decimal do lado {side_label}.",
         )
         csv_format_group.add_argument(
             f"--{side_prefix}-date-format",
             choices=("auto", "iso", "br", "us"),
-            default=None,
+            default=argparse.SUPPRESS,
             help=f"Override do formato de data do lado {side_label}.",
         )
         csv_format_group.add_argument(
             f"--{side_prefix}-delimiter",
-            default=None,
+            default=argparse.SUPPRESS,
             help=f"Override do delimitador CSV do lado {side_label}.",
         )
         csv_format_group.add_argument(
             f"--{side_prefix}-encoding",
-            default=None,
+            default=argparse.SUPPRESS,
             help=f"Override do encoding de leitura do lado {side_label}.",
         )
         csv_format_group.add_argument(
             f"--{side_prefix}-skip-rows",
             type=int,
-            default=None,
+            default=argparse.SUPPRESS,
             help=(
                 "Override de linhas iniciais ignoradas antes do cabeçalho CSV "
                 f"do lado {side_label}."
             ),
+        )
+        csv_format_group.add_argument(
+            f"--{side_prefix}-ignore-desc",
+            action="append",
+            default=argparse.SUPPRESS,
+            help=f"Override de padrões de descrição ignorados do lado {side_label} (repetível).",
         )
 
     policy_group = run_parser.add_argument_group("Janela e taxas")
     policy_group.add_argument(
         "--engine",
         choices=("global", "exact"),
-        default="global",
+        default=argparse.SUPPRESS,
         help="Motor de conciliação (padrão: global).",
     )
     policy_group.add_argument(
         "--days-before",
         type=int,
-        default=1,
+        default=argparse.SUPPRESS,
         help=(
             "Dias permitidos antes da data de --left (data_right - data_left >= -N; padrão: 1). "
             "Aumente se passar o extrato em --left."
@@ -1108,87 +1535,109 @@ def build_parser() -> argparse.ArgumentParser:
     policy_group.add_argument(
         "--days-after",
         type=int,
-        default=3,
+        default=argparse.SUPPRESS,
         help="Dias permitidos depois da data de --left (data_right - data_left <= +N; padrão: 3).",
     )
     policy_group.add_argument(
         "--calendar-mode",
         choices=("calendar", "business"),
-        default="calendar",
+        default=argparse.SUPPRESS,
         help="Contagem de janela de datas (padrão: calendar).",
     )
     policy_group.add_argument(
         "--timezone",
-        default="UTC",
+        default=argparse.SUPPRESS,
         help="Fuso horário IANA para timestamps com offset (padrão: UTC).",
     )
     policy_group.add_argument(
         "--max-residual-minor",
         type=int,
-        default=0,
+        default=argparse.SUPPRESS,
         help="Resíduo máximo em minor units (padrão: 0).",
     )
     policy_group.add_argument(
-        "--tie-epsilon", type=int, default=0, help="Margem de empate em unidades de custo (0)."
+        "--tie-epsilon",
+        type=int,
+        default=argparse.SUPPRESS,
+        help="Margem de empate em unidades de custo (0).",
     )
     policy_group.add_argument(
         "--fee-rule",
         action="append",
-        default=None,
+        default=argparse.SUPPRESS,
         metavar="NAME:RATE_BPS[:FIXED_MINOR]",
         help="Regra de taxa repetível (ex.: --fee-rule mdr:279 ou --fee-rule pix:0:50).",
     )
     policy_group.add_argument(
         "--rounding",
         choices=("half_up", "half_even", "floor", "ceiling"),
-        default="half_up",
+        default=argparse.SUPPRESS,
         help="Política de arredondamento de taxas (padrão: half_up).",
     )
     policy_group.add_argument(
         "--fee-order",
         choices=("before_sum", "after_sum"),
-        default="before_sum",
+        default=argparse.SUPPRESS,
         help="Ordem de cálculo de taxa em lotes (padrão: before_sum).",
     )
 
     budget_group = run_parser.add_argument_group("Orçamento")
     budget_group.add_argument(
-        "--max-group-size", type=int, default=6, help="Tamanho máximo de lote (padrão: 6)."
+        "--max-group-size",
+        type=int,
+        default=argparse.SUPPRESS,
+        help="Tamanho máximo de lote (padrão: 6).",
     )
     budget_group.add_argument(
         "--max-component-size",
         type=int,
-        default=128,
+        default=argparse.SUPPRESS,
         help="Tamanho máximo de componente (padrão: 128).",
     )
     budget_group.add_argument(
         "--max-search-nodes",
         type=int,
-        default=50_000,
+        default=argparse.SUPPRESS,
         help="Orçamento máximo de nós de busca por componente (padrão: 50000).",
     )
     budget_group.add_argument(
         "--component-timeout-ms",
         type=int,
-        default=2_000,
+        default=argparse.SUPPRESS,
         help="Tempo máximo em milissegundos por componente (padrão: 2000).",
     )
-    budget_group.add_argument("--seed", type=int, default=0, help="Seed de auditoria (padrão: 0).")
+    budget_group.add_argument(
+        "--seed", type=int, default=argparse.SUPPRESS, help="Seed de auditoria (padrão: 0)."
+    )
 
     output_group = run_parser.add_argument_group("Saída")
     output_group.add_argument("--json-out", type=Path, default=None, help="Caminho de saída JSON.")
     output_group.add_argument("--html-out", type=Path, default=None, help="Caminho de saída HTML.")
     output_group.add_argument(
+        "--csv-out", type=Path, default=None, help="Caminho de saída CSV seguro dos resultados."
+    )
+    output_group.add_argument(
         "--overwrite",
         action="store_true",
-        default=False,
+        default=argparse.SUPPRESS,
         help="Permite sobrescrever arquivos de saída existentes.",
     )
     output_group.add_argument(
         "--no-redact-html",
         action="store_true",
-        default=False,
+        default=argparse.SUPPRESS,
         help="Desliga redação de PII no relatório HTML (padrão: redação ativa).",
+    )
+    output_group.add_argument(
+        "--no-redact-csv",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Desliga redação de PII no arquivo CSV de saída (padrão: redação ativa).",
+    )
+    output_group.add_argument(
+        "--csv-delimiter",
+        default=argparse.SUPPRESS,
+        help="Delimitador do CSV de saída: ';', ',' ou '\\t' (padrão: ';').",
     )
     output_group.add_argument(
         "--base-dir",

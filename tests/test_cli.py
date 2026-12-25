@@ -1878,12 +1878,335 @@ class TestCliOfxAndBudgets:
         assert "use --date-format br|us ou --left-date-format/--right-date-format" in err_left
         assert "05/04/2026" not in err_left
 
+    def test_cli_run_with_toml_config_precedence_defaults_lt_toml_lt_cli(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # Left is 2026-05-10 (BR 10/05/2026), right is 2026-05-05 (delta = -5 days).
+        # Default days_before=1 fails; TOML sets days_before=3 & date_format="br" (still unmatched);
+        # CLI overrides only --days-before 5 while preserving TOML's date_format="br" and fee_rules!
+        left_csv = _write_text(
+            tmp_path / "left.csv",
+            "Data;Valor;Histórico\n"
+            "01/05/2026;;Saldo Anterior\n"
+            "10/05/2026;1.000,00;Venda Cartao\n",
+        )
+        right_csv = _write_text(
+            tmp_path / "right.csv",
+            "Data;Valor;Histórico\n"
+            "05/05/2026;972,10;Liquidacao Cartao\n",
+        )
+        toml_path = _write_text(
+            tmp_path / "lastro.toml",
+            """
+[window]
+days_before = 3
+days_after = 1
 
-def test_cli_and_html_exporter_use_only_python_stdlib() -> None:
-    """Enforce zero external runtime dependencies in CLI and HTML exporter modules."""
+[[fees.rules]]
+name = "mdr"
+rate_bps = 279
+
+[left]
+date_format = "br"
+decimal_convention = "br"
+date_col = "Data"
+amount_col = "Valor"
+desc_col = "Histórico"
+ignore_description_patterns = ["saldo anterior"]
+
+[right]
+date_format = "br"
+decimal_convention = "br"
+date_col = "Data"
+amount_col = "Valor"
+desc_col = "Histórico"
+
+[output]
+csv_delimiter = ","
+""",
+        )
+
+        # TOML alone: days_before=3 -> unmatched; date_format="br" honored; balance row ignored.
+        json_toml_only = tmp_path / "toml_only.json"
+        code_toml = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--config",
+                str(toml_path),
+                "--json-out",
+                str(json_toml_only),
+            ]
+        )
+        cap_toml = capsys.readouterr()
+        assert code_toml == EXIT_OK
+        assert cap_toml.err == ""
+        assert "linhas ignoradas (filtro): 1" in cap_toml.out
+        payload_toml = json.loads(json_toml_only.read_text(encoding="utf-8"))
+        assert payload_toml["metrics"]["confirmed_groups"] == 0
+        assert payload_toml["metrics"]["left_unmatched"] == 1
+
+        # CLI overrides only --days-before 5; TOML's date_format, fee_rule, ignore_desc stay.
+        json_override = tmp_path / "override.json"
+        csv_override = tmp_path / "override.csv"
+        code_override = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--config",
+                str(toml_path),
+                "--days-before",
+                "5",
+                "--json-out",
+                str(json_override),
+                "--csv-out",
+                str(csv_override),
+            ]
+        )
+        cap_ov = capsys.readouterr()
+        assert code_override == EXIT_OK
+        assert cap_ov.err == ""
+        assert "csv_output: written" in cap_ov.out
+        assert str(csv_override) not in cap_ov.out
+        assert "linhas ignoradas (filtro): 1" in cap_ov.out
+
+        payload_ov = json.loads(json_override.read_text(encoding="utf-8"))
+        assert payload_ov["metrics"]["confirmed_groups"] == 1
+        assert payload_ov["confirmed"][0]["explanation"]["fee_minor"] == 2_790
+
+        csv_bytes = csv_override.read_bytes()
+        assert csv_bytes.startswith(b"\xef\xbb\xbf")
+        first_line = csv_bytes.decode("utf-8-sig").splitlines()[0]
+        assert first_line.startswith("status,group_id,")
+
+    def test_cli_credit_debit_ignore_desc_and_all_three_outputs(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        left_csv = _write_text(
+            tmp_path / "banco_cd.csv",
+            "Data;Descricao;Credito;Debito\n"
+            "01/05/2026;Saldo Anterior;;\n"
+            "04/05/2026;=SUM(1,1);500,00;\n"
+            "05/05/2026;Boleto energia;;230,50\n",
+        )
+        right_csv = _write_text(
+            tmp_path / "erp.csv",
+            "Data;Valor;Descricao\n"
+            "04/05/2026;500,00;Recebimento PIX\n"
+            "05/05/2026;-230,50;Pagamento energia\n",
+        )
+        json_out = tmp_path / "out.json"
+        html_out = tmp_path / "out.html"
+        csv_out = tmp_path / "out.csv"
+
+        code = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--date-col",
+                "Data",
+                "--desc-col",
+                "Descricao",
+                "--left-credit-col",
+                "Credito",
+                "--left-debit-col",
+                "Debito",
+                "--right-amount-col",
+                "Valor",
+                "--date-format",
+                "br",
+                "--decimal-convention",
+                "br",
+                "--ignore-desc",
+                "saldo anterior",
+                "--json-out",
+                str(json_out),
+                "--html-out",
+                str(html_out),
+                "--csv-out",
+                str(csv_out),
+                "--no-redact-csv",
+            ]
+        )
+        cap = capsys.readouterr()
+        assert code == EXIT_OK
+        assert cap.err == ""
+        assert "Confirmados : 2 grupo(s)" in cap.out
+        assert "linhas ignoradas (filtro): 1" in cap.out
+        assert "json_output : written" in cap.out
+        assert "html_output : written" in cap.out
+        assert "csv_output: written" in cap.out
+        assert str(csv_out) not in cap.out
+
+        assert json_out.exists()
+        assert html_out.exists()
+        assert csv_out.exists()
+        csv_text = csv_out.read_bytes().decode("utf-8-sig")
+        assert "50000" in csv_text
+        assert "-23050" in csv_text
+        assert "'=SUM(1,1)" in csv_text
+
+    def test_cli_csv_out_collision_prevalidation_prevents_partial_writes(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        left_csv = _write_text(tmp_path / "l.csv", "date,amount\n2026-05-01,100.00\n")
+        right_csv = _write_text(tmp_path / "r.csv", "date,amount\n2026-05-01,100.00\n")
+        json_out = tmp_path / "same.out"
+        html_out = tmp_path / "report.html"
+
+        # 1. --csv-out collides with --json-out -> exit 3, zero files created
+        code_cj = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--json-out",
+                str(json_out),
+                "--html-out",
+                str(html_out),
+                "--csv-out",
+                str(json_out),
+            ]
+        )
+        err_cj = capsys.readouterr().err
+        assert code_cj == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[OUTPUT_PATH_COLLISION]" in err_cj
+        assert not json_out.exists()
+        assert not html_out.exists()
+
+        # 2. --csv-out collides with --html-out -> exit 3, zero files created
+        code_ch = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--json-out",
+                str(json_out),
+                "--html-out",
+                str(html_out),
+                "--csv-out",
+                str(html_out),
+            ]
+        )
+        err_ch = capsys.readouterr().err
+        assert code_ch == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[OUTPUT_PATH_COLLISION]" in err_ch
+        assert not json_out.exists()
+        assert not html_out.exists()
+
+        # 3. --csv-out collides with --left -> exit 3, zero files created
+        code_cl = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--json-out",
+                str(json_out),
+                "--csv-out",
+                str(left_csv),
+                "--overwrite",
+            ]
+        )
+        err_cl = capsys.readouterr().err
+        assert code_cl == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[OUTPUT_PATH_COLLISION]" in err_cl
+        assert not json_out.exists()
+
+    def test_cli_invalid_toml_config_returns_exit_2_without_leaking_pii(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        left_csv = _write_text(tmp_path / "l.csv", "date,amount\n2026-05-01,100.00\n")
+        right_csv = _write_text(tmp_path / "r.csv", "date,amount\n2026-05-01,100.00\n")
+        bad_toml = _write_text(
+            tmp_path / "secret_12345678901.toml",
+            "[run]\nunknown_key = 'cliente@empresa.com'\n",
+        )
+
+        code = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--config",
+                str(bad_toml),
+            ]
+        )
+        cap = capsys.readouterr()
+        assert code == EXIT_CONFIG_ERROR
+        assert "[UNKNOWN_CONFIG_KEY]" in cap.err
+        combined = cap.out + cap.err
+        assert "cliente@empresa.com" not in combined
+        assert "12345678901" not in combined
+        assert str(bad_toml) not in combined
+
+    def test_cli_row_error_reports_side_line_and_field_without_leaking_pii(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        cpf = "123.456.789-01"
+        email = "ana.costa@cliente.example"
+        left_csv = _write_text(
+            tmp_path / "left_ok.csv",
+            "date,amount,description\n"
+            "2026-05-01,100.00,OK 1\n",
+        )
+        right_csv = _write_text(
+            tmp_path / f"right_{cpf}.csv",
+            "date,amount,description\n"
+            "2026-05-01,100.00,Linha 2 ok\n"
+            "2026-05-02,200.00,Linha 3 ok\n"
+            "2026-05-03,300.00,Linha 4 ok\n"
+            f"2026-05-04,VALOR_INVALIDO,PIX CPF {cpf} {email}\n",
+        )
+
+        code = main(["run", "--left", str(left_csv), "--right", str(right_csv)])
+        cap = capsys.readouterr()
+        assert code == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[INVALID_AMOUNT_FORMAT]" in cap.err
+        assert "lado=right" in cap.err
+        assert "linha=5" in cap.err
+        assert "campo=amount" in cap.err
+        assert "Traceback" not in cap.err
+        combined = cap.out + cap.err
+        assert cpf not in combined
+        assert email not in combined
+        assert "VALOR_INVALIDO" not in combined
+        assert str(right_csv) not in combined
+
+
+def test_cli_and_io_v11_modules_use_only_python_stdlib() -> None:
+    """Enforce zero external runtime dependencies in CLI, HTML, CSV exporter, and config loader."""
     repo_root = Path(__file__).resolve().parents[1]
     targets = [
         repo_root / "src" / "lastro" / "__main__.py",
+        repo_root / "src" / "lastro" / "io" / "config_loader.py",
+        repo_root / "src" / "lastro" / "io" / "csv_exporter.py",
         repo_root / "src" / "lastro" / "io" / "html_exporter.py",
         *sorted((repo_root / "src" / "lastro" / "cli").glob("*.py")),
     ]

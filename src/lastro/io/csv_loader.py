@@ -19,7 +19,7 @@ from lastro.domain.errors import (
     InputSecurityError,
     LastroError,
 )
-from lastro.domain.money import CurrencyCode
+from lastro.domain.money import CurrencyCode, Money
 from lastro.domain.records import CanonicalRecord, QuarantineRecord, Side, SourceProvenance
 from lastro.io.normalizer import (
     DateFormatMode,
@@ -48,7 +48,7 @@ class CsvColumnMapping:
     """Column-name mapping from CSV header columns to canonical financial record fields."""
 
     booking_date: str = "booking_date"
-    amount: str = "amount"
+    amount: str | None = "amount"
     currency: str | None = None
     value_date: str | None = None
     description: str | None = None
@@ -57,10 +57,48 @@ class CsvColumnMapping:
     record_id: str | None = None
     dc_indicator: str | None = None
     tag_columns: tuple[str, ...] = ()
+    credit_column: str | None = None
+    debit_column: str | None = None
 
     def __post_init__(self) -> None:
         require_non_empty_str(self.booking_date, "booking_date", use_config_error=True)
-        require_non_empty_str(self.amount, "amount", use_config_error=True)
+
+        has_amount = self.amount is not None
+        has_credit = self.credit_column is not None
+        has_debit = self.debit_column is not None
+
+        if has_amount:
+            if has_credit or has_debit:
+                raise ConfigurationError(
+                    "Cannot configure amount together with credit_column or debit_column",
+                    code="INVALID_COLUMN_MAPPING",
+                )
+            if not isinstance(self.amount, str) or not self.amount.strip():
+                raise ConfigurationError(
+                    "amount column name must be a non-empty string",
+                    code="INVALID_COLUMN_MAPPING",
+                )
+        else:
+            if not (has_credit and has_debit):
+                raise ConfigurationError(
+                    "Must configure either amount or both credit_column and debit_column",
+                    code="INVALID_COLUMN_MAPPING",
+                )
+            if not isinstance(self.credit_column, str) or not self.credit_column.strip():
+                raise ConfigurationError(
+                    "credit_column must be a non-empty string",
+                    code="INVALID_COLUMN_MAPPING",
+                )
+            if not isinstance(self.debit_column, str) or not self.debit_column.strip():
+                raise ConfigurationError(
+                    "debit_column must be a non-empty string",
+                    code="INVALID_COLUMN_MAPPING",
+                )
+            if self.credit_column.strip() == self.debit_column.strip():
+                raise ConfigurationError(
+                    "credit_column and debit_column must be distinct columns",
+                    code="INVALID_COLUMN_MAPPING",
+                )
 
         for field_name, value in (
             ("currency", self.currency),
@@ -93,8 +131,12 @@ class CsvColumnMapping:
         """Return `{logical_role: csv_column_name}` for all configured mapped columns."""
         roles: dict[str, str] = {
             "booking_date": self.booking_date,
-            "amount": self.amount,
         }
+        if self.amount is not None:
+            roles["amount"] = self.amount
+        elif self.credit_column is not None and self.debit_column is not None:
+            roles["credit_column"] = self.credit_column
+            roles["debit_column"] = self.debit_column
         optional_pairs: tuple[tuple[str, str | None], ...] = (
             ("currency", self.currency),
             ("value_date", self.value_date),
@@ -138,6 +180,7 @@ class CsvLoadOptions:
     allow_symlinks: bool = False
     batch_namespace: str = ""
     max_field_chars: int = 16_384
+    ignore_description_patterns: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.columns, CsvColumnMapping):
@@ -224,6 +267,17 @@ class CsvLoadOptions:
         require_strict_int(
             self.max_field_chars, "max_field_chars", minimum=64, use_config_error=True
         )
+        if not isinstance(self.ignore_description_patterns, tuple):
+            raise ConfigurationError(
+                "ignore_description_patterns must be a tuple of non-empty strings",
+                code="INVALID_IGNORE_PATTERNS",
+            )
+        for pattern in self.ignore_description_patterns:
+            if not isinstance(pattern, str) or not normalize_description(pattern):
+                raise ConfigurationError(
+                    "ignore_description_patterns elements must be non-empty strings",
+                    code="INVALID_IGNORE_PATTERNS",
+                )
 
 
 def _validate_encoding_name(name: str) -> None:
@@ -568,7 +622,7 @@ class CsvRecordLoader:
                     side=side,
                 )
 
-                records, quarantined = self._consume_rows(
+                records, quarantined, ignored_rows = self._consume_rows(
                     reader=reader,
                     headers=headers,
                     header_index=header_index,
@@ -604,6 +658,7 @@ class CsvRecordLoader:
             quarantined=tuple(quarantined),
             source_sha256=source_sha256,
             source_name=source_name,
+            ignored_rows=ignored_rows,
         )
 
     def _validate_header(
@@ -678,14 +733,20 @@ class CsvRecordLoader:
         config: ReconciliationConfig,
         header_row_number: int = 1,
         skipped_rows: int = 0,
-    ) -> tuple[list[CanonicalRecord], list[QuarantineRecord]]:
+    ) -> tuple[list[CanonicalRecord], list[QuarantineRecord], int]:
         records: list[CanonicalRecord] = []
         quarantined: list[QuarantineRecord] = []
         occurrence_counts: dict[str, int] = {}
         seen_explicit_ids: set[str] = set()
         expected_col_count = len(headers)
         data_row_count = 0
+        ignored_rows = 0
         row_number = header_row_number  # Header is row 1 + skip_rows; first data row follows.
+        normalized_ignore_patterns = tuple(
+            normalize_description(pattern)
+            for pattern in self._options.ignore_description_patterns
+        )
+        desc_col_name = self._options.columns.description
 
         while True:
             row_number += 1
@@ -706,6 +767,19 @@ class CsvRecordLoader:
 
             data_row_count += 1
             check_row_count(skipped_rows + data_row_count, config.budgets.max_rows_per_side)
+
+            if (
+                normalized_ignore_patterns
+                and desc_col_name is not None
+                and not is_blank
+                and len(raw_row) == expected_col_count
+            ):
+                raw_desc = raw_row[header_index[desc_col_name]]
+                if len(raw_desc) <= self._options.max_field_chars:
+                    norm_desc = normalize_description(raw_desc)
+                    if any(pattern in norm_desc for pattern in normalized_ignore_patterns):
+                        ignored_rows += 1
+                        continue
 
             if len(raw_row) == expected_col_count:
                 raw_fingerprint = build_raw_fingerprint(
@@ -768,7 +842,7 @@ class CsvRecordLoader:
             normalized = self._normalizer.normalize(record, config=config)
             records.append(normalized)
 
-        return records, quarantined
+        return records, quarantined, ignored_rows
 
     def _parse_row(
         self,
@@ -837,42 +911,22 @@ class CsvRecordLoader:
             if raw_dc:
                 external_dc = raw_dc
 
-        # 3. Amount
-        raw_amount = raw_row[header_index[cols.amount]]
-        try:
-            money = parse_money(
+        # 3. Amount (single column or separate credit/debit columns)
+        if cols.amount is not None:
+            raw_amount = raw_row[header_index[cols.amount]]
+            money = self._parse_amount_cell(
                 raw_amount,
                 currency=currency,
-                convention=self._options.decimal_convention,
-                decimal_places=self._options.decimal_places,
-                allow_currency_symbol=self._options.allow_currency_symbol,
-                allow_dc_markers=self._options.allow_dc_markers,
-                debit_is_negative=self._options.debit_is_negative,
-                external_dc_marker=external_dc,
-            )
-        except CurrencyMismatchError as exc:
-            expected_curr = exc.safe_context.get("expected_currency")
-            detected_sym = exc.safe_context.get("detected_symbol")
-            raise _RowParseFailure(
-                error_code=exc.code,
                 field_name=cols.amount,
-                message="Currency symbol in amount cell conflicts with row currency",
-                is_currency_mismatch=True,
-                expected_currency=expected_curr if isinstance(expected_curr, str) else None,
-                detected_symbol=detected_sym if isinstance(detected_sym, str) else None,
-            ) from exc
-        except InputSecurityError as exc:
-            field_name = (
-                cols.dc_indicator
-                if exc.code in ("INVALID_DC_MARKER", "CONTROL_CHAR_IN_DC_MARKER")
-                and cols.dc_indicator is not None
-                else cols.amount
+                external_dc=external_dc,
+                dc_indicator_col=cols.dc_indicator,
             )
-            raise _RowParseFailure(
-                error_code=exc.code,
-                field_name=field_name,
-                message="Invalid monetary amount in CSV row",
-            ) from exc
+        else:
+            money = self._parse_credit_debit_amount(
+                raw_row=raw_row,
+                header_index=header_index,
+                currency=currency,
+            )
 
         # 4. Booking date
         effective_timezone = self._options.timezone_name or config.window.timezone_name
@@ -1003,6 +1057,120 @@ class CsvRecordLoader:
             ),
             tags=tags,
         )
+
+    def _parse_amount_cell(
+        self,
+        raw_amount: str,
+        *,
+        currency: CurrencyCode,
+        field_name: str,
+        external_dc: str | None,
+        dc_indicator_col: str | None = None,
+    ) -> Money:
+        try:
+            return parse_money(
+                raw_amount,
+                currency=currency,
+                convention=self._options.decimal_convention,
+                decimal_places=self._options.decimal_places,
+                allow_currency_symbol=self._options.allow_currency_symbol,
+                allow_dc_markers=self._options.allow_dc_markers,
+                debit_is_negative=self._options.debit_is_negative,
+                external_dc_marker=external_dc,
+            )
+        except CurrencyMismatchError as exc:
+            expected_curr = exc.safe_context.get("expected_currency")
+            detected_sym = exc.safe_context.get("detected_symbol")
+            raise _RowParseFailure(
+                error_code=exc.code,
+                field_name=field_name,
+                message="Currency symbol in amount cell conflicts with row currency",
+                is_currency_mismatch=True,
+                expected_currency=expected_curr if isinstance(expected_curr, str) else None,
+                detected_symbol=detected_sym if isinstance(detected_sym, str) else None,
+            ) from exc
+        except InputSecurityError as exc:
+            resolved_field = (
+                dc_indicator_col
+                if exc.code in ("INVALID_DC_MARKER", "CONTROL_CHAR_IN_DC_MARKER")
+                and dc_indicator_col is not None
+                else field_name
+            )
+            raise _RowParseFailure(
+                error_code=exc.code,
+                field_name=resolved_field,
+                message="Invalid monetary amount in CSV row",
+            ) from exc
+
+    def _parse_credit_debit_amount(
+        self,
+        *,
+        raw_row: list[str],
+        header_index: dict[str, int],
+        currency: CurrencyCode,
+    ) -> Money:
+        cols = self._options.columns
+        credit_col = cols.credit_column
+        debit_col = cols.debit_column
+        if credit_col is None or debit_col is None:
+            raise ConfigurationError(
+                "credit_column and debit_column must be configured when amount is None",
+                code="INVALID_COLUMN_MAPPING",
+            )
+
+        raw_credit = raw_row[header_index[credit_col]]
+        raw_debit = raw_row[header_index[debit_col]]
+        has_credit_cell = bool(raw_credit.strip())
+        has_debit_cell = bool(raw_debit.strip())
+
+        if not has_credit_cell and not has_debit_cell:
+            raise _RowParseFailure(
+                error_code="EMPTY_AMOUNT",
+                field_name=credit_col,
+                message="Both credit and debit amount cells are empty",
+            )
+
+        credit_money: Money | None = None
+        if has_credit_cell:
+            credit_money = self._parse_amount_cell(
+                raw_credit,
+                currency=currency,
+                field_name=credit_col,
+                external_dc=None,
+            )
+            if credit_money.amount_minor < 0:
+                raise _RowParseFailure(
+                    error_code="CONFLICTING_CREDIT_DEBIT",
+                    field_name=credit_col,
+                    message="Negative amount is not allowed in credit column",
+                )
+
+        debit_money: Money | None = None
+        if has_debit_cell:
+            debit_money = self._parse_amount_cell(
+                raw_debit,
+                currency=currency,
+                field_name=debit_col,
+                external_dc=None,
+            )
+
+        if (
+            credit_money is not None
+            and credit_money.amount_minor > 0
+            and debit_money is not None
+            and debit_money.amount_minor != 0
+        ):
+            raise _RowParseFailure(
+                error_code="CONFLICTING_CREDIT_DEBIT",
+                field_name=credit_col,
+                message="Both credit and debit columns contain non-zero values",
+            )
+
+        if credit_money is not None and credit_money.amount_minor > 0:
+            return credit_money
+        if debit_money is not None and debit_money.amount_minor != 0:
+            return Money(amount_minor=-abs(debit_money.amount_minor), currency=currency)
+        return Money.zero(currency)
 
 
 __all__ = [

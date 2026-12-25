@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from lastro.domain._validation import require_non_empty_str, require_sha256_hex
+from lastro.domain._validation import require_non_empty_str, require_sha256_hex, require_strict_int
 from lastro.domain.config import ReconciliationConfig
 from lastro.domain.records import CanonicalRecord, QuarantineRecord, Side
 
@@ -19,6 +19,7 @@ class LoadOutput:
     quarantined: tuple[QuarantineRecord, ...]
     source_sha256: str
     source_name: str
+    ignored_rows: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.records, tuple):
@@ -27,6 +28,7 @@ class LoadOutput:
             raise TypeError("quarantined must be a tuple of QuarantineRecord")
         require_sha256_hex(self.source_sha256, "source_sha256")
         require_non_empty_str(self.source_name, "source_name")
+        require_strict_int(self.ignored_rows, "ignored_rows", minimum=0)
 
 
 class RecordLoader(Protocol):

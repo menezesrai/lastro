@@ -619,3 +619,236 @@ class TestCsvSkipRowsAndTimezoneOption:
         out = CsvRecordLoader(opts).load(csv_path, side=Side.LEFT, config=ReconciliationConfig())
         assert len(out.records) == 1
         assert out.records[0].booking_date == date(2026, 3, 15)
+
+
+class TestCsvSeparateCreditDebitColumns:
+    def test_credit_and_debit_columns_parse_all_valid_sign_forms(self, tmp_path: Path) -> None:
+        csv_path = _write_csv(
+            tmp_path / "extrato_cd.csv",
+            (
+                "Data;Descrição;Crédito;Débito\n"
+                "04/05/2026;PIX recebido;500,00;\n"
+                "05/05/2026;Boleto pago;;230,50\n"
+                "06/05/2026;Tarifa com sinal negativo;;-150,00\n"
+                "07/05/2026;Credito com debito zero;120,00;0,00\n"
+                "08/05/2026;Debito com credito zero;0,00;80,25\n"
+                "09/05/2026;Lancamento zerado;0,00;\n"
+            ),
+        )
+        options = CsvLoadOptions(
+            columns=CsvColumnMapping(
+                booking_date="Data",
+                amount=None,
+                credit_column="Crédito",
+                debit_column="Débito",
+                description="Descrição",
+            ),
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.BR,
+            date_mode=DateFormatMode.BR,
+            base_dir=tmp_path,
+        )
+        out = CsvRecordLoader(options).load(csv_path, side=Side.LEFT, config=ReconciliationConfig())
+        assert out.quarantined == ()
+        assert out.ignored_rows == 0
+        assert [r.money.amount_minor for r in out.records] == [
+            50_000,
+            -23_050,
+            -15_000,
+            12_000,
+            -8_025,
+            0,
+        ]
+
+    def test_credit_debit_conflicts_and_empty_rows_in_strict_and_permissive(
+        self, tmp_path: Path
+    ) -> None:
+        cols = CsvColumnMapping(
+            booking_date="Data",
+            amount=None,
+            credit_column="Credito",
+            debit_column="Debito",
+            description="Desc",
+        )
+
+        # Negative credit is rejected with CONFLICTING_CREDIT_DEBIT.
+        neg_credit_csv = _write_csv(
+            tmp_path / "neg_credit.csv",
+            "Data;Desc;Credito;Debito\n04/05/2026;Estorno;-100,00;\n",
+        )
+        strict_opts = CsvLoadOptions(
+            columns=cols,
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.BR,
+            date_mode=DateFormatMode.BR,
+            strict=True,
+            base_dir=tmp_path,
+        )
+        with pytest.raises(InputSecurityError) as neg_exc:
+            CsvRecordLoader(strict_opts).load(
+                neg_credit_csv, side=Side.LEFT, config=ReconciliationConfig()
+            )
+        assert neg_exc.value.code == "CONFLICTING_CREDIT_DEBIT"
+
+        # Both credit and debit non-zero is rejected with CONFLICTING_CREDIT_DEBIT.
+        both_filled_csv = _write_csv(
+            tmp_path / "both_filled.csv",
+            "Data;Desc;Credito;Debito\n04/05/2026;Conflito;100,00;50,00\n",
+        )
+        with pytest.raises(InputSecurityError) as both_exc:
+            CsvRecordLoader(strict_opts).load(
+                both_filled_csv, side=Side.LEFT, config=ReconciliationConfig()
+            )
+        assert both_exc.value.code == "CONFLICTING_CREDIT_DEBIT"
+
+        # Both empty is rejected with EMPTY_AMOUNT.
+        both_empty_csv = _write_csv(
+            tmp_path / "both_empty.csv",
+            "Data;Desc;Credito;Debito\n04/05/2026;Sem valor;;\n",
+        )
+        with pytest.raises(InputSecurityError) as empty_exc:
+            CsvRecordLoader(strict_opts).load(
+                both_empty_csv, side=Side.LEFT, config=ReconciliationConfig()
+            )
+        assert empty_exc.value.code == "EMPTY_AMOUNT"
+
+        # Permissive mode quarantines all 3 failure classes while keeping valid rows.
+        mixed_csv = _write_csv(
+            tmp_path / "mixed_cd.csv",
+            (
+                "Data;Desc;Credito;Debito\n"
+                "04/05/2026;Ok credito;200,00;\n"
+                "05/05/2026;Credito negativo;-10,00;\n"
+                "06/05/2026;Ambos;10,00;20,00\n"
+                "07/05/2026;Vazio;;\n"
+                "08/05/2026;Ok debito;;45,00\n"
+            ),
+        )
+        permissive_opts = CsvLoadOptions(
+            columns=cols,
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.BR,
+            date_mode=DateFormatMode.BR,
+            strict=False,
+            base_dir=tmp_path,
+        )
+        out = CsvRecordLoader(permissive_opts).load(
+            mixed_csv, side=Side.RIGHT, config=ReconciliationConfig()
+        )
+        assert [r.money.amount_minor for r in out.records] == [20_000, -4_500]
+        assert [(q.row_number, q.error_code) for q in out.quarantined] == [
+            (3, "CONFLICTING_CREDIT_DEBIT"),
+            (4, "CONFLICTING_CREDIT_DEBIT"),
+            (5, "EMPTY_AMOUNT"),
+        ]
+
+    def test_invalid_column_mappings_raise_configuration_error(self) -> None:
+        invalid_cases: tuple[tuple[str | None, str | None, str | None], ...] = (
+            (None, None, None),
+            (None, "Credito", None),
+            (None, None, "Debito"),
+            ("Valor", "Credito", "Debito"),
+            ("Valor", "Credito", None),
+            ("Valor", None, "Debito"),
+            (None, "Valor", "Valor"),
+            (None, "  ", "Debito"),
+            (None, "Credito", ""),
+            ("   ", None, None),
+        )
+        for amount_col, credit_col, debit_col in invalid_cases:
+            with pytest.raises(ConfigurationError) as exc_info:
+                CsvColumnMapping(
+                    amount=amount_col,
+                    credit_column=credit_col,
+                    debit_column=debit_col,
+                )
+            assert exc_info.value.code == "INVALID_COLUMN_MAPPING"
+
+
+class TestCsvIgnoreDescriptionPatterns:
+    def test_opt_in_balance_filter_skips_matching_rows_and_tracks_count(
+        self, tmp_path: Path
+    ) -> None:
+        csv_path = _write_csv(
+            tmp_path / "extrato_saldos.csv",
+            (
+                "Data;Descrição;Valor\n"
+                "30/04/2026;Saldo Anterior;\n"
+                "04/05/2026;PIX recebido;1.450,00\n"
+                "04/05/2026;  SALDO DO DIA  ;\n"
+                "05/05/2026;Pagamento fornecedor;-230,90\n"
+                "05/05/2026;Saldo do dia 05/05;1.219,10\n"
+            ),
+        )
+        cols = CsvColumnMapping(booking_date="Data", amount="Valor", description="Descrição")
+
+        # Default (empty patterns): nothing is silently ignored; empty-amount balance fails.
+        default_opts = CsvLoadOptions(
+            columns=cols,
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.BR,
+            date_mode=DateFormatMode.BR,
+            base_dir=tmp_path,
+        )
+        with pytest.raises(InputSecurityError) as exc_info:
+            CsvRecordLoader(default_opts).load(
+                csv_path, side=Side.LEFT, config=ReconciliationConfig()
+            )
+        assert exc_info.value.code == "EMPTY_AMOUNT"
+
+        # With explicit opt-in patterns, matching rows are ignored cleanly and counted.
+        filtered_opts = CsvLoadOptions(
+            columns=cols,
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.BR,
+            date_mode=DateFormatMode.BR,
+            ignore_description_patterns=("saldo anterior", "saldo do dia"),
+            base_dir=tmp_path,
+        )
+        out = CsvRecordLoader(filtered_opts).load(
+            csv_path, side=Side.LEFT, config=ReconciliationConfig()
+        )
+        assert out.ignored_rows == 3
+        assert out.quarantined == ()
+        assert [r.money.amount_minor for r in out.records] == [145_000, -23_090]
+        assert out.records[0].provenance is not None
+        assert out.records[0].provenance.row_number == 3
+        assert out.records[1].provenance is not None
+        assert out.records[1].provenance.row_number == 5
+
+    def test_ignored_rows_still_count_toward_max_rows_per_side_budget(
+        self, tmp_path: Path
+    ) -> None:
+        csv_path = _write_csv(
+            tmp_path / "only_saldos.csv",
+            (
+                "Data;Descrição;Valor\n"
+                "01/05/2026;Saldo Anterior;\n"
+                "02/05/2026;Saldo do Dia;\n"
+                "03/05/2026;Saldo do Dia;\n"
+                "04/05/2026;PIX;100,00\n"
+            ),
+        )
+        opts = CsvLoadOptions(
+            columns=CsvColumnMapping(
+                booking_date="Data", amount="Valor", description="Descrição"
+            ),
+            default_currency=BRL,
+            decimal_convention=DecimalConvention.BR,
+            date_mode=DateFormatMode.BR,
+            ignore_description_patterns=("saldo anterior", "saldo do dia"),
+            base_dir=tmp_path,
+        )
+        capped_cfg = ReconciliationConfig(budgets=ResourceBudgets(max_rows_per_side=3))
+        with pytest.raises(ResourceLimitError) as exc_info:
+            CsvRecordLoader(opts).load(csv_path, side=Side.LEFT, config=capped_cfg)
+        assert exc_info.value.code == "ROW_COUNT_LIMIT_EXCEEDED"
+
+    def test_invalid_ignore_description_patterns_raise_configuration_error(self) -> None:
+        with pytest.raises(ConfigurationError) as empty_exc:
+            CsvLoadOptions(default_currency=BRL, ignore_description_patterns=("   ",))
+        assert empty_exc.value.code == "INVALID_IGNORE_PATTERNS"
+
+        with pytest.raises(ConfigurationError) as empty_str_exc:
+            CsvLoadOptions(default_currency=BRL, ignore_description_patterns=("saldo", ""))
+        assert empty_str_exc.value.code == "INVALID_IGNORE_PATTERNS"
