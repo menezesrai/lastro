@@ -611,10 +611,27 @@ class TestUIPackagingAndStdlib:
         js_text = static_pkg.joinpath("app.js").read_text(encoding="utf-8")
 
         assert "<!--LASTRO_SESSION_META-->" in index_text
+        assert "step-number" not in index_text
+        assert "Seus arquivos não saem deste computador" not in index_text
+        assert "Conciliação financeira 100% local e offline" not in index_text
+        assert (
+            'id="settings-drawer" class="settings-drawer" aria-label="Configurações" hidden'
+            in index_text
+        )
+        assert 'id="btn-toggle-settings"' in index_text
+        assert 'id="export-menu" class="menu-pop menu-up" hidden' in index_text
+        assert 'data-tab="quarantined" hidden' in index_text
+        assert "#111214" in css_text
+        assert "#22242a" in css_text
+        assert "#23262d" in css_text
+        assert "#26282e" in css_text
+        assert "#f3f4f6" in css_text
         assert "tabular-nums" in css_text
+        assert "table-layout: fixed" in css_text
         assert "[hidden]" in css_text
         assert "display: none !important" in css_text
         assert "formatDescriptionCounterparty" in js_text
+        assert "INTERNAL_HASH_ID_RE" in js_text
         assert "TIE_WITHIN_EPSILON" in js_text
         assert "NO_COUNTERPART_IN_CURRENCY" in js_text
         assert "MANUAL_ACKNOWLEDGED" in js_text

@@ -236,10 +236,10 @@ class TestHtmlResultExporter:
         out_path = exporter.export(result, tmp_path / "relatorio.html")
         html_doc = out_path.read_text(encoding="utf-8")
 
-        # Partial banner + audit + metrics + equations + sections
+        # Partial banner + audit + summary + equations + sections
         assert "Resultado Parcial" in html_doc
-        assert "Grupos e Casos" in html_doc
-        assert "Registros (Esquerda / Direita)" in html_doc
+        assert "Resumo Financeiro" in html_doc
+        assert "Privacidade ativa" in html_doc
         assert "match-001" in html_doc
         assert "match-002" in html_doc
         assert "1:1" in html_doc
@@ -247,7 +247,7 @@ class TestHtmlResultExporter:
         assert "BRL 1.000,00 - BRL 972,10 = taxa BRL 27,90 + residual BRL 0,00" in html_doc
         assert "amb-001" in html_doc
         assert "TIE_WITHIN_EPSILON" in html_doc
-        assert "Hipóteses concorrentes (2)" in html_doc
+        assert "2 opções" in html_doc
         assert "NO_CANDIDATE_IN_WINDOW" in html_doc
         assert "right-99" in html_doc
         assert "INVALID_AMOUNT_FORMAT" in html_doc
@@ -456,7 +456,7 @@ class TestHtmlResultExporter:
         assert "[CNPJ]" in redacted_html
         assert "[EMAIL]" in redacted_html
         assert "[NUMBER]" in redacted_html
-        assert "privacidade: ativa (texto livre oculto)" in redacted_html
+        assert "Privacidade ativa" in redacted_html
         redacted_payload = _extract_embedded_json(redacted_html)
         assert redacted_payload["privacy_mode"] is True
         redacted_records = redacted_payload["records"]
@@ -473,7 +473,8 @@ class TestHtmlResultExporter:
         assert email in raw_html
         assert account in raw_html
         assert f"EMPRESA {cnpj}" in raw_html
-        assert "privacidade: ativa (texto livre oculto)" not in raw_html
+        assert "Privacidade ativa" not in raw_html
+        assert "Texto completo" in raw_html
         raw_payload = _extract_embedded_json(raw_html)
         assert raw_payload["privacy_mode"] is False
 
@@ -1079,7 +1080,7 @@ class TestHtmlResultExporter:
         assert "BRL 60,00" in html_a
         assert "2026-01-11" in html_a
         assert "BRL 40,00" in html_a
-        assert "privacidade: ativa (texto livre oculto)" in html_a
+        assert "Privacidade ativa" in html_a
         assert rec1["description"] == ""
         assert rec1["counterparty"] is None
         assert rec2["description"] == ""
@@ -1321,19 +1322,25 @@ class TestHtmlResultExporter:
             result, records=(*left_records, *right_records)
         )
         for token in (
-            "Escolher esta hipótese",
-            "Selecionada ✓",
+            "Escolher",
+            "Selecionada",
             "Reconhecer",
-            "Limpar seleções",
+            "Limpar",
             "Baixar decisions.json",
-            "Motivo (opcional)",
-            "Revisor (opcional)",
+            'id="lastro-review-controls" class="review-controls" hidden',
+            'id="lastro-audit-pop"',
+            "id-trunc",
+            "Empate de custo",
+            'placeholder="Motivo"',
+            'placeholder="Revisor"',
             "URL.createObjectURL",
             "new Blob",
             'aria-live="polite"',
             'aria-pressed="false"',
         ):
             assert token in html_doc
+        # Quarantine tab is omitted when there are 0 quarantined rows
+        assert 'data-tab="quarantined"' not in html_doc
 
         embedded = _extract_embedded_json(html_doc)
         assert embedded["has_redacted_ids"] is False

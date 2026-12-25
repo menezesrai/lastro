@@ -4,6 +4,8 @@
   const tokenMeta = document.querySelector('meta[name="lastro-token"]');
   const SESSION_TOKEN = tokenMeta ? tokenMeta.getAttribute("content") || "" : "";
 
+  const INTERNAL_HASH_ID_RE = /^(?:left|right)-[0-9a-f]{12,}#\d+$/i;
+
   const state = {
     presets: {},
     slots: {
@@ -15,10 +17,14 @@
       confirm: [],
       acknowledge_unmatched: [],
     },
+    expandedGroups: {},
     lastResult: null,
     activeTab: "all",
     searchQuery: "",
     busy: false,
+    settingsCustomized: false,
+    dirtyConfig: false,
+    decisionsDirty: false,
   };
 
   function byId(id) {
@@ -48,14 +54,13 @@
     byId("global-alert").hidden = true;
   }
 
-  function formatBytes(bytes) {
-    if (bytes < 1024) {
-      return bytes + " B";
+  function markSettingsModified() {
+    state.settingsCustomized = true;
+    byId("settings-dot").hidden = false;
+    if (state.lastResult) {
+      state.dirtyConfig = true;
+      updateFooter();
     }
-    if (bytes < 1024 * 1024) {
-      return (bytes / 1024).toFixed(1).replace(".", ",") + " KB";
-    }
-    return (bytes / (1024 * 1024)).toFixed(2).replace(".", ",") + " MB";
   }
 
   function parseDecimalToScaledInt(rawText, decimals) {
@@ -86,6 +91,19 @@
     return String(whole) + "," + frac;
   }
 
+  function stripCurrencyPrefix(formatted, currency) {
+    const raw = String(formatted || "");
+    if (!currency) {
+      return raw;
+    }
+    const prefix = currency + " ";
+    return raw.indexOf(prefix) === 0 ? raw.slice(prefix.length) : raw;
+  }
+
+  function isNegativeFormatted(formatted) {
+    return String(formatted || "").indexOf("-") !== -1;
+  }
+
   async function apiFetch(url, options) {
     const opts = options || {};
     const headers = Object.assign({}, opts.headers || {}, {
@@ -93,30 +111,117 @@
     });
     const response = await fetch(url, Object.assign({}, opts, { headers: headers }));
     if (!response.ok) {
-      let errMsg = "Não foi possível completar a solicitação (HTTP " + response.status + ").";
+      let errMsg = "HTTP " + response.status;
       try {
         const errData = await response.json();
         if (errData && errData.error && errData.error.message) {
           errMsg = errData.error.message;
         }
       } catch (_ignored) {
-        // Keep generic message
+        // Keep HTTP status fallback
       }
       throw new Error(errMsg);
     }
     return response;
   }
 
-  function updateReconcileAvailability() {
+  function setSettingsOpen(open) {
+    const drawer = byId("settings-drawer");
+    const btn = byId("btn-toggle-settings");
+    drawer.hidden = !open;
+    btn.classList.toggle("is-active", open);
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  function setFilesOpen(open) {
+    const uploadSection = byId("upload-section");
+    const btn = byId("btn-toggle-files");
+    uploadSection.hidden = !open;
+    btn.classList.toggle("is-active", open);
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  function updateTopContext() {
+    if (!state.lastResult) {
+      byId("top-context").textContent = "Nova conciliação";
+      return;
+    }
+    const parts = [];
+    if (state.slots.left && state.slots.left.display_name) {
+      parts.push(state.slots.left.display_name);
+    }
+    if (state.slots.right && state.slots.right.display_name) {
+      parts.push(state.slots.right.display_name);
+    }
+    byId("top-context").textContent = parts.length > 0 ? parts.join(" · ") : "Conciliação";
+  }
+
+  function totalPendingDecisions() {
+    return (
+      state.activeDecisions.confirm.length + state.activeDecisions.acknowledge_unmatched.length
+    );
+  }
+
+  function countResultEntries(data) {
+    return (
+      data.confirmed.length +
+      data.ambiguous.length +
+      data.unmatched.length +
+      data.quarantined.length
+    );
+  }
+
+  function updateFooter() {
     const ready = Boolean(state.slots.left && state.slots.right) && !state.busy;
-    byId("btn-reconcile").disabled = !ready;
-    const hint = byId("reconcile-hint");
+    const pending = totalPendingDecisions();
+    const btn = byId("btn-reconcile");
+    const status = byId("footer-status");
+    const reviewInline = byId("review-inline");
+    const exportMenu = byId("export-menu");
+    const hasResult = Boolean(state.lastResult);
+
     if (state.busy) {
-      hint.textContent = "Processando conciliação...";
-    } else if (state.slots.left && state.slots.right) {
-      hint.textContent = "Tudo pronto! Clique para conciliar os dois arquivos.";
+      btn.disabled = true;
+      btn.textContent = "Conciliando...";
+    } else if (hasResult && state.decisionsDirty && pending > 0) {
+      btn.disabled = !ready;
+      btn.textContent = "Aplicar revisões";
+    } else if (hasResult && state.dirtyConfig) {
+      btn.disabled = !ready;
+      btn.textContent = "Reconferir";
+    } else if (hasResult) {
+      btn.disabled = false;
+      btn.textContent = "Exportar HTML";
     } else {
-      hint.textContent = "Envie os dois arquivos no Passo 1 para liberar a conciliação.";
+      btn.disabled = !ready;
+      btn.textContent = "Conciliar";
+    }
+
+    reviewInline.hidden = pending === 0;
+    if (pending === 0) {
+      byId("review-fields").hidden = true;
+      byId("btn-review-note").setAttribute("aria-expanded", "false");
+      byId("btn-review-note").classList.remove("is-active");
+    }
+    exportMenu.hidden = !hasResult;
+
+    if (state.busy) {
+      status.textContent = "Processando...";
+    } else if (pending > 0 && state.decisionsDirty) {
+      status.textContent = pending === 1 ? "1 revisão" : String(pending) + " revisões";
+    } else if (hasResult) {
+      const total = countResultEntries(state.lastResult);
+      const baseText = total === 1 ? "1 lançamento" : String(total) + " lançamentos";
+      status.textContent =
+        pending > 0
+          ? baseText + " · " + (pending === 1 ? "1 manual" : String(pending) + " manuais")
+          : baseText;
+    } else if (state.slots.left && state.slots.right) {
+      status.textContent = "2 arquivos prontos";
+    } else if (state.slots.left || state.slots.right) {
+      status.textContent = "1 arquivo";
+    } else {
+      status.textContent = "Aguardando arquivos";
     }
   }
 
@@ -130,40 +235,29 @@
 
   function populateSideFromInspection(slot, uploadData) {
     const insp = uploadData.inspection;
-    byId("dropzone-" + slot).classList.add("is-loaded");
+    byId("empty-" + slot).hidden = true;
     byId("status-" + slot).hidden = false;
     byId("filename-" + slot).textContent = uploadData.display_name;
-    byId("filesize-" + slot).textContent = formatBytes(uploadData.size_bytes);
 
-    const fmtLabels = { csv: "CSV", xlsx: "Excel", ofx: "OFX" };
-    const parts = [(fmtLabels[insp.detected_format] || insp.detected_format) + " detectado"];
+    const fmtLabels = { csv: "CSV", xlsx: "XLSX", ofx: "OFX" };
+    const parts = [fmtLabels[insp.detected_format] || String(insp.detected_format || "").toUpperCase()];
     if (insp.selected_sheet) {
-      parts.push("aba " + insp.selected_sheet);
+      parts.push(insp.selected_sheet);
+    } else if (insp.detected_currency) {
+      parts.push(insp.detected_currency);
+    } else if (insp.detected_format === "csv" && insp.delimiter) {
+      parts.push(insp.delimiter === "\t" ? "TAB" : insp.delimiter);
     }
-    if (insp.detected_format === "csv" && insp.delimiter) {
-      parts.push("separador " + (insp.delimiter === "\t" ? "TAB" : "'" + insp.delimiter + "'"));
-    }
-    if (insp.detected_format !== "ofx") {
-      parts.push(
-        insp.skip_rows === 1 ? "1 linha pulada" : String(insp.skip_rows) + " linhas puladas"
-      );
-    }
-    const cols = insp.suggested_columns || {};
-    if (cols.credit_col && cols.debit_col && !cols.amount_col) {
-      parts.push("Crédito/Débito");
-    } else if (cols.amount_col) {
-      parts.push("Valor único");
-    }
-    if (insp.detected_currency) {
-      parts.push("moeda " + insp.detected_currency);
-    }
-    byId("badge-" + slot).textContent = parts.join(" • ");
+    byId("badge-" + slot).textContent = parts.join(" · ");
 
-    // Sheet dropdown for XLSX with >1 sheets
     const sheetRow = byId("sheet-row-" + slot);
     const sheetSelect = byId("sheet-" + slot);
     sheetSelect.replaceChildren();
-    if (insp.detected_format === "xlsx" && Array.isArray(insp.sheet_names) && insp.sheet_names.length > 1) {
+    if (
+      insp.detected_format === "xlsx" &&
+      Array.isArray(insp.sheet_names) &&
+      insp.sheet_names.length > 1
+    ) {
       insp.sheet_names.forEach(function (name) {
         const opt = el("option", "", name);
         opt.value = name;
@@ -177,19 +271,17 @@
       sheetRow.hidden = true;
     }
 
-    // Warnings
     const warnBox = byId("warnings-" + slot);
     warnBox.replaceChildren();
     if (Array.isArray(insp.warnings) && insp.warnings.length > 0) {
       insp.warnings.forEach(function (w) {
-        warnBox.appendChild(el("div", "", "Aviso: " + w));
+        warnBox.appendChild(el("div", "", w));
       });
       warnBox.hidden = false;
     } else {
       warnBox.hidden = true;
     }
 
-    // Datalist headers
     const datalist = byId("headers-" + slot);
     datalist.replaceChildren();
     if (Array.isArray(insp.headers)) {
@@ -200,9 +292,9 @@
       });
     }
 
-    // Fill reading inputs
+    const cols = insp.suggested_columns || {};
     byId(slot + "-encoding").value = insp.encoding || "utf-8-sig";
-    byId(slot + "-delimiter").value = insp.delimiter === "\t" ? "\\t" : (insp.delimiter || "");
+    byId(slot + "-delimiter").value = insp.delimiter === "\t" ? "\\t" : insp.delimiter || "";
     byId(slot + "-skip-rows").value = String(insp.skip_rows || 0);
     byId(slot + "-date-col").value = cols.date_col || "";
     byId(slot + "-desc-col").value = cols.description_col || "";
@@ -243,10 +335,15 @@
       if (slot === "left" || slot === "right") {
         state.slots[slot] = data;
         populateSideFromInspection(slot, data);
-        updateReconcileAvailability();
+        if (state.lastResult) {
+          state.dirtyConfig = true;
+        }
+        updateTopContext();
+        updateFooter();
       } else if (slot === "config") {
         applyConfigToForm(data.config);
-        byId("shortcut-status").textContent = "Configuração carregada: " + data.display_name;
+        markSettingsModified();
+        showAlert("Importado", data.display_name, true);
       } else if (slot === "decisions") {
         const dec = data.decisions || {};
         state.activeDecisions = {
@@ -255,14 +352,15 @@
             ? dec.acknowledge_unmatched
             : [],
         };
-        const total =
-          (data.confirm_matches_count || 0) + (data.acknowledge_unmatched_count || 0);
-        byId("shortcut-status").textContent =
-          "Revisões carregadas (" + total + "): " + data.display_name;
-        renderReviewBar();
+        state.decisionsDirty = totalPendingDecisions() > 0;
+        markSettingsModified();
+        updateFooter();
+        if (state.lastResult) {
+          renderResultsList();
+        }
       }
     } catch (err) {
-      showAlert("Falha ao carregar arquivo", err.message, false);
+      showAlert("Erro ao carregar", err.message, false);
     }
   }
 
@@ -277,8 +375,12 @@
       const data = await response.json();
       state.slots[slot] = data;
       populateSideFromInspection(slot, data);
+      if (state.lastResult) {
+        state.dirtyConfig = true;
+        updateFooter();
+      }
     } catch (err) {
-      showAlert("Falha ao trocar de aba", err.message, false);
+      showAlert("Erro ao ler aba", err.message, false);
     }
   }
 
@@ -352,7 +454,9 @@
     if (cfg.max_residual_minor !== undefined && cfg.max_residual_minor !== null) {
       byId("adv-max-residual").value = String(cfg.max_residual_minor);
     }
-    byId("rule-desc-tiebreak").checked = Boolean(cfg.description_weight && cfg.description_weight > 0);
+    byId("rule-desc-tiebreak").checked = Boolean(
+      cfg.description_weight && cfg.description_weight > 0
+    );
     if (cfg.fee_order) {
       byId("rule-fee-order").value = cfg.fee_order;
     }
@@ -376,49 +480,57 @@
   }
 
   function renderFeeRules() {
+    const panel = byId("fee-panel");
     const container = byId("fee-rules-list");
     container.replaceChildren();
+    panel.hidden = state.feeRules.length === 0;
+
     state.feeRules.forEach(function (rule, idx) {
       const row = el("div", "fee-row");
 
       const nameField = el("div", "field");
-      nameField.appendChild(el("label", "", "Nome da taxa"));
+      nameField.appendChild(el("label", "", "Nome"));
       const nameInput = el("input");
       nameInput.type = "text";
       nameInput.value = rule.name;
-      nameInput.placeholder = "Ex.: mdr_credito";
+      nameInput.placeholder = "mdr_credito";
       nameInput.addEventListener("input", function () {
         state.feeRules[idx].name = nameInput.value;
+        markSettingsModified();
       });
       nameField.appendChild(nameInput);
 
       const rateField = el("div", "field");
-      rateField.appendChild(el("label", "", "Percentual (%)"));
+      rateField.appendChild(el("label", "", "Taxa %"));
       const rateInput = el("input");
       rateInput.type = "text";
       rateInput.value = rule.rateText;
-      rateInput.placeholder = "Ex.: 2,49";
+      rateInput.placeholder = "2,49";
       rateInput.addEventListener("input", function () {
         state.feeRules[idx].rateText = rateInput.value;
+        markSettingsModified();
       });
       rateField.appendChild(rateInput);
 
       const fixedField = el("div", "field");
-      fixedField.appendChild(el("label", "", "Taxa fixa (R$)"));
+      fixedField.appendChild(el("label", "", "Fixo R$"));
       const fixedInput = el("input");
       fixedInput.type = "text";
       fixedInput.value = rule.fixedText;
-      fixedInput.placeholder = "Ex.: 0,50";
+      fixedInput.placeholder = "0,50";
       fixedInput.addEventListener("input", function () {
         state.feeRules[idx].fixedText = fixedInput.value;
+        markSettingsModified();
       });
       fixedField.appendChild(fixedInput);
 
-      const removeBtn = el("button", "btn btn-danger-outline btn-sm", "Remover");
+      const removeBtn = el("button", "btn-seg", "×");
       removeBtn.type = "button";
+      removeBtn.setAttribute("aria-label", "Remover taxa");
       removeBtn.addEventListener("click", function () {
         state.feeRules.splice(idx, 1);
         renderFeeRules();
+        markSettingsModified();
       });
 
       row.appendChild(nameField);
@@ -476,9 +588,7 @@
       const fixedMinor = parseDecimalToScaledInt(rule.fixedText, 2);
       if (rateBps === null || fixedMinor === null) {
         throw new Error(
-          "Valor inválido na taxa '" +
-            (rule.name || "taxa_" + (i + 1)) +
-            "'. Use números com até duas casas decimais (ex.: 2,49)."
+          "Valor inválido na taxa '" + (rule.name || "taxa_" + (i + 1)) + "'."
         );
       }
       parsedFees.push({
@@ -561,12 +671,12 @@
     try {
       payload = collectConfigPayload(true);
     } catch (err) {
-      showAlert("Verifique as regras informadas", err.message, false);
+      showAlert("Regra inválida", err.message, false);
       return;
     }
 
     state.busy = true;
-    updateReconcileAvailability();
+    updateFooter();
     try {
       const response = await apiFetch("/api/reconcile", {
         method: "POST",
@@ -575,14 +685,25 @@
       });
       const data = await response.json();
       state.lastResult = data;
+      state.dirtyConfig = false;
+      state.decisionsDirty = false;
+      state.expandedGroups = {};
+
+      // Transition to ultra-minimal results layout: hide upload & settings drawers
+      byId("workspace").classList.remove("is-initial");
+      byId("upload-section").classList.add("is-compact");
+      setFilesOpen(false);
+      setSettingsOpen(false);
+      byId("btn-toggle-files").hidden = false;
       byId("results-section").hidden = false;
+
+      updateTopContext();
       renderAllResults();
-      byId("results-section").scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (err) {
-      showAlert("Não foi possível conciliar", err.message, false);
+      showAlert("Falha na conciliação", err.message, false);
     } finally {
       state.busy = false;
-      updateReconcileAvailability();
+      updateFooter();
     }
   }
 
@@ -615,7 +736,6 @@
     } else {
       const leftSet = new Set(hyp.left_ids);
       const rightSet = new Set(hyp.right_ids);
-      // Remove any previous choice that shares the same left or right record
       state.activeDecisions.confirm = state.activeDecisions.confirm.filter(function (c) {
         const sharesLeft = c.left_ids.some(function (id) {
           return leftSet.has(id);
@@ -644,7 +764,8 @@
       }
       state.activeDecisions.confirm.push(entry);
     }
-    renderReviewBar();
+    state.decisionsDirty = true;
+    updateFooter();
     renderResultsList();
   }
 
@@ -671,30 +792,16 @@
         record_id: recordId,
       });
     }
-    renderReviewBar();
+    state.decisionsDirty = true;
+    updateFooter();
     renderResultsList();
   }
 
-  function renderReviewBar() {
-    const cCount = state.activeDecisions.confirm.length;
-    const aCount = state.activeDecisions.acknowledge_unmatched.length;
-    const total = cCount + aCount;
-    const bar = byId("review-bar");
-    if (total === 0) {
-      bar.hidden = true;
-      return;
+  function appendMetaSegment(parent, text, cls) {
+    if (parent.childNodes.length > 0) {
+      parent.appendChild(el("span", "summary-sep", "·"));
     }
-    bar.hidden = false;
-    byId("review-bar-count").textContent =
-      total === 1 ? "1 revisão marcada" : String(total) + " revisões marcadas";
-    const parts = [];
-    if (cCount > 0) {
-      parts.push(cCount + " confirmação(ões)");
-    }
-    if (aCount > 0) {
-      parts.push(aCount + " reconhecimento(s)");
-    }
-    byId("review-bar-detail").textContent = parts.join(" • ");
+    parent.appendChild(el("span", cls || "", text));
   }
 
   function renderFinancialSummary(data) {
@@ -704,79 +811,69 @@
     const metrics = data.summary.metrics;
 
     if (finRows.length === 0) {
-      const emptyPanel = el("div", "currency-panel");
-      emptyPanel.appendChild(el("p", "summary-meta", "Nenhum lançamento ativo encontrado nos arquivos."));
-      wrap.appendChild(emptyPanel);
+      wrap.appendChild(el("div", "summary-meta", "Sem lançamentos ativos"));
       return;
     }
 
-    finRows.forEach(function (row) {
-      const panel = el("div", "currency-panel");
-      const head = el("div", "currency-panel-head");
-      head.appendChild(el("h3", "currency-title", "Resumo financeiro (" + row.currency + ")"));
-      const metaText =
-        "Planilha: " +
-        metrics.left_total +
-        " • Extrato: " +
-        metrics.right_total +
-        (data.ignored_rows.left + data.ignored_rows.right > 0
-          ? " • Linhas de saldo ignoradas: " + (data.ignored_rows.left + data.ignored_rows.right)
-          : "");
-      head.appendChild(el("span", "summary-meta", metaText));
-      panel.appendChild(head);
-
-      const grid = el("div", "kpi-grid");
-
-      const kpiConf = el("div", "kpi-card is-confirmed");
-      kpiConf.appendChild(el("div", "kpi-label", "Confirmados"));
-      kpiConf.appendChild(el("div", "kpi-value", row.confirmed_right_formatted));
-      kpiConf.appendChild(
-        el(
-          "div",
-          "kpi-sub",
-          row.confirmed_groups + " grupo(s) • Bruto " + row.confirmed_left_formatted
-        )
+    finRows.forEach(function (fin) {
+      const line = el("div", "summary-line");
+      const totalStr = fin.confirmed_right_formatted || fin.currency + " 0,00";
+      const totalNode = el(
+        "span",
+        "summary-total" + (isNegativeFormatted(totalStr) ? " is-neg" : ""),
+        totalStr
       );
-      grid.appendChild(kpiConf);
+      totalNode.title =
+        "Bruto " +
+        fin.confirmed_left_formatted +
+        " · Residual " +
+        fin.confirmed_residual_formatted;
+      line.appendChild(totalNode);
 
-      const kpiFee = el("div", "kpi-card");
-      kpiFee.appendChild(el("div", "kpi-label", "Taxas / MDR"));
-      kpiFee.appendChild(el("div", "kpi-value", row.confirmed_fee_formatted));
-      kpiFee.appendChild(el("div", "kpi-sub", "Residual " + row.confirmed_residual_formatted));
-      grid.appendChild(kpiFee);
+      const meta = el("div", "summary-meta");
+      const confLabel =
+        fin.confirmed_groups === 1
+          ? "1 confirmado"
+          : String(fin.confirmed_groups) + " confirmados";
+      appendMetaSegment(meta, confLabel, "");
 
-      const kpiAmb = el("div", "kpi-card is-ambiguous");
-      kpiAmb.appendChild(el("div", "kpi-label", "Para revisar"));
-      kpiAmb.appendChild(el("div", "kpi-value", row.ambiguous_left_formatted));
-      kpiAmb.appendChild(
-        el(
-          "div",
-          "kpi-sub",
-          metrics.ambiguous_cases +
-            " caso(s) • Extrato " +
-            row.ambiguous_right_formatted
-        )
-      );
-      grid.appendChild(kpiAmb);
+      if (fin.confirmed_fee_minor && fin.confirmed_fee_minor !== 0) {
+        appendMetaSegment(
+          meta,
+          "Taxas " + stripCurrencyPrefix(fin.confirmed_fee_formatted, fin.currency),
+          ""
+        );
+      }
 
-      const kpiUnm = el("div", "kpi-card");
-      kpiUnm.appendChild(el("div", "kpi-label", "Sem vínculo"));
-      kpiUnm.appendChild(el("div", "kpi-value", row.unmatched_right_formatted));
-      kpiUnm.appendChild(
-        el(
-          "div",
-          "kpi-sub",
-          "Planilha " +
-            row.unmatched_left_formatted +
-            " • " +
-            (row.unmatched_left_count + row.unmatched_right_count) +
-            " item(ns)"
-        )
-      );
-      grid.appendChild(kpiUnm);
+      if (metrics.ambiguous_cases > 0) {
+        appendMetaSegment(
+          meta,
+          metrics.ambiguous_cases === 1
+            ? "1 revisão"
+            : String(metrics.ambiguous_cases) + " revisões",
+          "summary-warn"
+        );
+      }
 
-      panel.appendChild(grid);
-      wrap.appendChild(panel);
+      const unmCount = fin.unmatched_left_count + fin.unmatched_right_count;
+      if (unmCount > 0) {
+        appendMetaSegment(
+          meta,
+          unmCount === 1 ? "1 sem vínculo" : String(unmCount) + " sem vínculo",
+          "summary-neg"
+        );
+      }
+
+      if (metrics.quarantined_total > 0) {
+        appendMetaSegment(
+          meta,
+          String(metrics.quarantined_total) + " quarentena",
+          "summary-neg"
+        );
+      }
+
+      line.appendChild(meta);
+      wrap.appendChild(line);
     });
   }
 
@@ -792,58 +889,50 @@
     const labels = {
       all: "Todos",
       confirmed: "Confirmados",
-      ambiguous: "Para revisar",
+      ambiguous: "Revisão",
       unmatched: "Sem vínculo",
       quarantined: "Quarentena",
     };
 
-    document.querySelectorAll(".tab-btn").forEach(function (btn) {
+    if (counts.quarantined === 0 && state.activeTab === "quarantined") {
+      state.activeTab = "all";
+    }
+
+    document.querySelectorAll(".seg-btn").forEach(function (btn) {
       const tab = btn.getAttribute("data-tab");
-      btn.textContent = labels[tab] + " (" + counts[tab] + ")";
+      if (tab === "quarantined") {
+        btn.hidden = counts.quarantined === 0;
+      }
+      const isActive = tab === state.activeTab;
+      btn.classList.toggle("is-active", isActive);
+      btn.setAttribute("aria-selected", isActive ? "true" : "false");
+
+      btn.replaceChildren();
+      btn.appendChild(document.createTextNode(labels[tab]));
+      if (counts[tab] > 0) {
+        btn.appendChild(el("span", "seg-count", String(counts[tab])));
+      }
     });
   }
 
   const AMBIGUITY_INFO_PT = {
-    TIE_WITHIN_EPSILON: {
-      badge: "Empate técnico",
-      message:
-        "Mais de uma combinação possível com o mesmo valor e janela de datas. Escolha abaixo qual vínculo corresponde à realidade.",
-    },
-    COMPETING_HYPOTHESES: {
-      badge: "Combinações concorrentes",
-      message:
-        "Há combinações concorrentes disputando o mesmo lançamento. Selecione a opção correta abaixo.",
-    },
-    SEARCH_BUDGET_EXCEEDED: {
-      badge: "Limite de busca atingido",
-      message:
-        "Muitos lançamentos parecidos na mesma janela atingiram o limite automático de busca. Revise manualmente as opções.",
-    },
-    STRONG_KEY_CONFLICT: {
-      badge: "Conflito de identificador",
-      message:
-        "Conflito entre identificadores fortes de lançamento. Confirme manualmente o vínculo correto.",
-    },
+    TIE_WITHIN_EPSILON: "Empate",
+    COMPETING_HYPOTHESES: "Concorrente",
+    SEARCH_BUDGET_EXCEEDED: "Limite",
+    STRONG_KEY_CONFLICT: "Conflito",
   };
 
   const UNMATCHED_REASON_PT = {
-    NO_CANDIDATE_IN_WINDOW:
-      "Nenhum lançamento compatível encontrado na janela de datas configurada.",
-    OUTSIDE_DATE_WINDOW:
-      "Há lançamento parecido no outro arquivo, mas fora da janela de datas configurada.",
-    AMOUNT_OUTSIDE_TOLERANCE:
-      "Nenhum lançamento com valor compatível dentro da tolerância e das taxas configuradas.",
-    CURRENCY_MISMATCH: "Não há contrapartida na mesma moeda para este lançamento.",
-    NO_COUNTERPART_IN_CURRENCY: "Não há contrapartida na mesma moeda para este lançamento.",
-    FEE_OUTSIDE_RANGE:
-      "A diferença de valor ficou fora da faixa das regras de taxa configuradas.",
-    BLOCKED_BY_CONFIRMED_PEER:
-      "Um possível par já foi confirmado em outro vínculo prioritário.",
-    COMPONENT_BUDGET_EXCEEDED:
-      "O grupo de lançamentos excedeu o limite automático de tamanho para conciliação.",
-    MANUAL_ACKNOWLEDGED:
-      "Lançamento reconhecido manualmente como sem vínculo (ex.: tarifa ou ajuste).",
-    UNSPECIFIED: "Lançamento sem vínculo encontrado no outro arquivo.",
+    NO_CANDIDATE_IN_WINDOW: "Sem par na janela",
+    OUTSIDE_DATE_WINDOW: "Fora da janela",
+    AMOUNT_OUTSIDE_TOLERANCE: "Fora da tolerância",
+    CURRENCY_MISMATCH: "Moeda distinta",
+    NO_COUNTERPART_IN_CURRENCY: "Moeda distinta",
+    FEE_OUTSIDE_RANGE: "Taxa fora da faixa",
+    BLOCKED_BY_CONFIRMED_PEER: "Par já confirmado",
+    COMPONENT_BUDGET_EXCEEDED: "Lote acima do limite",
+    MANUAL_ACKNOWLEDGED: "Reconhecido",
+    UNSPECIFIED: "Sem vínculo",
   };
 
   function normalizeTextCompare(value) {
@@ -860,25 +949,55 @@
       if (normalizeTextCompare(desc) === normalizeTextCompare(cp)) {
         return desc;
       }
-      return desc + " • " + cp;
+      return desc + " · " + cp;
     }
     return desc || cp;
   }
 
-  function buildRecordBox(title, records) {
-    const box = el("div", "side-box");
-    box.appendChild(el("div", "side-box-title", title));
-    records.forEach(function (rec) {
-      const line = el("div", "entry-line");
-      line.appendChild(el("span", "tabular", rec.date || "—"));
-      line.appendChild(el("strong", "tabular", rec.amount_formatted || "—"));
-      const descText = formatDescriptionCounterparty(rec.description, rec.counterparty);
-      if (descText) {
-        line.appendChild(el("span", "entry-desc", descText));
+  function cleanVisibleFallbackId(recordId) {
+    const raw = String(recordId || "").trim();
+    if (!raw || INTERNAL_HASH_ID_RE.test(raw)) {
+      return "Lançamento";
+    }
+    return raw;
+  }
+
+  function summarizeSideRecords(records) {
+    if (!Array.isArray(records) || records.length === 0) {
+      return { text: "—", title: "" };
+    }
+    if (records.length === 1) {
+      const r = records[0];
+      const human = formatDescriptionCounterparty(r.description, r.counterparty);
+      const visible = human || cleanVisibleFallbackId(r.record_id);
+      const titleParts = [];
+      if (human) {
+        titleParts.push(human);
       }
-      box.appendChild(line);
-    });
-    return box;
+      if (r.record_id) {
+        titleParts.push(r.record_id);
+      }
+      return {
+        text: visible,
+        title: titleParts.join(" · "),
+      };
+    }
+    const preview = records
+      .map(function (r) {
+        const desc = formatDescriptionCounterparty(r.description, r.counterparty);
+        return (desc || r.amount_formatted || r.record_id || "") + (r.record_id ? " [" + r.record_id + "]" : "");
+      })
+      .join("\n");
+    return {
+      text: String(records.length) + " lançamentos",
+      title: preview,
+    };
+  }
+
+  function primaryDateForRecords(leftRecs, rightRecs) {
+    const firstRight = rightRecs && rightRecs.length > 0 ? rightRecs[0].date : "";
+    const firstLeft = leftRecs && leftRecs.length > 0 ? leftRecs[0].date : "";
+    return firstRight || firstLeft || "—";
   }
 
   function matchesSearch(textParts) {
@@ -889,170 +1008,280 @@
     return haystack.indexOf(state.searchQuery) !== -1;
   }
 
-  function renderConfirmedCard(item) {
-    const card = el("article", "result-card is-confirmed");
-    const head = el("div", "result-card-head");
-    const badges = el("div", "result-badges");
-    badges.appendChild(el("span", "pill pill-confirmed", "Confirmado • " + item.cardinality));
-    if (item.rule_name === "manual_override") {
-      badges.appendChild(el("span", "pill pill-unmatched", "Revisão manual"));
-    } else if (item.explanation && item.explanation.fee_rule_name) {
-      badges.appendChild(el("span", "pill pill-unmatched", "Taxa: " + item.explanation.fee_rule_name));
+  function buildTextCell(text, titleText, isMuted) {
+    const td = el("td", "");
+    const inner = el("div", isMuted ? "cell-text cell-muted" : "cell-text", text || "—");
+    if (titleText) {
+      inner.title = titleText;
     }
-    head.appendChild(badges);
-    head.appendChild(el("span", "mono", item.decision_id));
-    card.appendChild(head);
-
-    if (item.explanation && item.explanation.equation) {
-      card.appendChild(el("div", "equation-line", item.explanation.equation));
-    }
-
-    const sides = el("div", "sides-compare");
-    sides.appendChild(buildRecordBox("Planilha / ERP", item.left_records || []));
-    sides.appendChild(buildRecordBox("Extrato bancário", item.right_records || []));
-    card.appendChild(sides);
-    return card;
+    td.appendChild(inner);
+    return td;
   }
 
-  function renderAmbiguousCard(item) {
-    const card = el("article", "result-card is-ambiguous");
-    const head = el("div", "result-card-head");
-    const badges = el("div", "result-badges");
-    const ambInfo = AMBIGUITY_INFO_PT[item.kind] || null;
-    badges.appendChild(el("span", "pill pill-ambiguous", "Para revisar"));
-    const kindPill = el("span", "pill pill-unmatched", ambInfo ? ambInfo.badge : item.kind);
-    if (item.kind) {
-      kindPill.title = item.kind;
-    }
-    badges.appendChild(kindPill);
-    head.appendChild(badges);
-    head.appendChild(el("span", "mono", item.case_id));
-    card.appendChild(head);
+  function appendConfirmedRows(tbody, item) {
+    const exp = item.explanation || {};
+    const leftRecs = item.left_records || [];
+    const rightRecs = item.right_records || [];
+    const isBatch = leftRecs.length > 1 || rightRecs.length > 1;
+    const hasFee = Boolean(exp.fee_minor && exp.fee_minor !== 0);
+    const hasResidual = Boolean(exp.residual_minor && exp.residual_minor !== 0);
+    const isOpen = Boolean(state.expandedGroups[item.decision_id]);
 
-    const reasonText = ambInfo ? ambInfo.message : item.reason;
-    if (reasonText) {
-      const reasonEl = el("p", "field-help", reasonText);
-      if (item.kind) {
-        reasonEl.title = item.kind;
-      }
-      card.appendChild(reasonEl);
-    }
-
-    const hyps = item.hypotheses || [];
-    if (hyps.length > 0) {
-      const list = el("div", "hypotheses-list");
-      hyps.forEach(function (hyp, idx) {
-        const selected = isHypothesisSelected(hyp);
-        const hCard = el("div", "hypothesis-card" + (selected ? " is-selected" : ""));
-        const hHead = el("div", "hypothesis-head");
-        const hLabel =
-          "Opção " +
-          (idx + 1) +
-          " (" +
-          hyp.cardinality +
-          (hyp.explanation && hyp.explanation.fee_rule_name
-            ? " • taxa " + hyp.explanation.fee_rule_name
-            : "") +
-          ")";
-        hHead.appendChild(el("strong", "", hLabel));
-
-        const pickBtn = el(
-          "button",
-          selected ? "btn btn-primary btn-sm" : "btn btn-subtle btn-sm",
-          selected ? "Opção escolhida" : "Escolher esta opção"
-        );
-        pickBtn.type = "button";
-        pickBtn.setAttribute("aria-pressed", selected ? "true" : "false");
-        pickBtn.addEventListener("click", function () {
-          toggleHypothesisSelection(hyp);
-        });
-        hHead.appendChild(pickBtn);
-        hCard.appendChild(hHead);
-
-        if (hyp.explanation && hyp.explanation.equation) {
-          hCard.appendChild(el("div", "equation-line", hyp.explanation.equation));
-        }
-
-        const sides = el("div", "sides-compare");
-        sides.appendChild(buildRecordBox("Planilha / ERP", hyp.left_records || []));
-        sides.appendChild(buildRecordBox("Extrato bancário", hyp.right_records || []));
-        hCard.appendChild(sides);
-        list.appendChild(hCard);
-      });
-      card.appendChild(list);
-    } else {
-      const sides = el("div", "sides-compare");
-      sides.appendChild(buildRecordBox("Planilha / ERP", item.left_records || []));
-      sides.appendChild(buildRecordBox("Extrato bancário", item.right_records || []));
-      card.appendChild(sides);
-    }
-    return card;
-  }
-
-  function renderUnmatchedCard(item) {
-    const card = el("article", "result-card is-unmatched");
-    const head = el("div", "result-card-head");
-    const badges = el("div", "result-badges");
-    const isAckApplied = item.reason_code === "MANUAL_ACKNOWLEDGED";
-    badges.appendChild(
-      el(
-        "span",
-        isAckApplied ? "pill pill-confirmed" : "pill pill-unmatched",
-        isAckApplied ? "Reconhecido manualmente" : "Sem vínculo"
-      )
-    );
-    badges.appendChild(
-      el("span", "pill pill-unmatched", item.side === "LEFT" ? "Planilha / ERP" : "Extrato bancário")
-    );
-    head.appendChild(badges);
-
-    const selected = isUnmatchedAckSelected(item.side, item.record_id);
-    const ackBtn = el(
-      "button",
-      selected ? "btn btn-primary btn-sm" : "btn btn-subtle btn-sm",
-      selected ? "Marcado para reconhecer" : "Reconhecer (ex.: tarifa)"
-    );
-    ackBtn.type = "button";
-    ackBtn.setAttribute("aria-pressed", selected ? "true" : "false");
-    ackBtn.addEventListener("click", function () {
-      toggleUnmatchedAck(item.side, item.record_id);
+    const tr = el("tr", "row-expandable");
+    tr.addEventListener("click", function () {
+      state.expandedGroups[item.decision_id] = !state.expandedGroups[item.decision_id];
+      renderResultsList();
     });
-    head.appendChild(ackBtn);
-    card.appendChild(head);
 
-    const line = el("div", "entry-line");
-    line.appendChild(el("span", "tabular", item.date || "—"));
-    line.appendChild(el("strong", "tabular", item.amount_formatted || "—"));
-    const descText = formatDescriptionCounterparty(item.description, item.counterparty);
-    if (descText) {
-      line.appendChild(el("span", "entry-desc", descText));
-    }
-    card.appendChild(line);
+    // Data
+    tr.appendChild(el("td", "col-date", primaryDateForRecords(leftRecs, rightRecs)));
 
-    if (item.reason_code) {
-      const ptReason = UNMATCHED_REASON_PT[item.reason_code] || UNMATCHED_REASON_PT.UNSPECIFIED;
-      const diagEl = el("p", "field-help", "Motivo: " + ptReason);
-      diagEl.title = item.reason_code;
-      card.appendChild(diagEl);
+    // Planilha / ERP & Extrato
+    const leftSum = summarizeSideRecords(leftRecs);
+    const rightSum = summarizeSideRecords(rightRecs);
+    tr.appendChild(buildTextCell(leftSum.text, leftSum.title, false));
+    tr.appendChild(buildTextCell(rightSum.text, rightSum.title, false));
+
+    // Status (clean text hierarchy, zero pills)
+    let statusText = "Confirmado";
+    if (item.rule_name === "manual_override") {
+      statusText = "Confirmado · Manual";
+    } else if (isBatch) {
+      statusText = "Confirmado · " + item.cardinality;
+    } else if (hasFee) {
+      statusText = "Confirmado · Taxa";
     }
-    return card;
+    const statusTd = el("td", "col-status status-ok", statusText);
+    if (exp.equation) {
+      statusTd.title = exp.equation;
+    }
+    tr.appendChild(statusTd);
+
+    // Valor
+    const valStr = exp.right_total_formatted || "—";
+    const valTd = el(
+      "td",
+      "col-num" + (isNegativeFormatted(valStr) ? " val-neg" : ""),
+      valStr
+    );
+    if (hasFee || hasResidual) {
+      valTd.title = exp.equation || "";
+    }
+    tr.appendChild(valTd);
+
+    // Action column: empty unless batch/fee/expanded
+    const actTd = el("td", "col-action");
+    if (isBatch || hasFee || hasResidual) {
+      actTd.appendChild(el("span", "cell-muted", isOpen ? "▾" : "▸"));
+    }
+    tr.appendChild(actTd);
+    tbody.appendChild(tr);
+
+    if (isOpen) {
+      const dTr = el("tr", "row-detail");
+      const dTd = el("td", "");
+      dTd.colSpan = 6;
+
+      const grid = el("div", "detail-grid");
+      const lCol = el("div", "");
+      lCol.appendChild(el("div", "detail-col-title", "Planilha / ERP"));
+      leftRecs.forEach(function (r) {
+        const line = el("div", "detail-line");
+        const desc =
+          formatDescriptionCounterparty(r.description, r.counterparty) ||
+          cleanVisibleFallbackId(r.record_id);
+        const leftSpan = el("span", "cell-muted tabular", (r.date || "—") + " · " + desc);
+        if (r.record_id) {
+          leftSpan.title = r.record_id;
+        }
+        line.appendChild(leftSpan);
+        line.appendChild(el("span", "tabular", r.amount_formatted || "—"));
+        lCol.appendChild(line);
+      });
+
+      const rCol = el("div", "");
+      rCol.appendChild(el("div", "detail-col-title", "Extrato"));
+      rightRecs.forEach(function (r) {
+        const line = el("div", "detail-line");
+        const desc =
+          formatDescriptionCounterparty(r.description, r.counterparty) ||
+          cleanVisibleFallbackId(r.record_id);
+        const rightSpan = el("span", "cell-muted tabular", (r.date || "—") + " · " + desc);
+        if (r.record_id) {
+          rightSpan.title = r.record_id;
+        }
+        line.appendChild(rightSpan);
+        line.appendChild(el("span", "tabular", r.amount_formatted || "—"));
+        rCol.appendChild(line);
+      });
+
+      grid.appendChild(lCol);
+      grid.appendChild(rCol);
+      dTd.appendChild(grid);
+
+      if (exp.equation) {
+        dTd.appendChild(el("div", "detail-eq mono", exp.equation));
+      }
+      dTr.appendChild(dTd);
+      tbody.appendChild(dTr);
+    }
   }
 
-  function renderQuarantinedCard(item) {
-    const card = el("article", "result-card is-quarantined");
-    const head = el("div", "result-card-head");
-    const badges = el("div", "result-badges");
-    badges.appendChild(el("span", "pill pill-quarantined", "Quarentena"));
-    badges.appendChild(
-      el("span", "pill pill-unmatched", item.side === "LEFT" ? "Planilha / ERP" : "Extrato bancário")
+  function appendAmbiguousRows(tbody, item) {
+    const ambLabel = AMBIGUITY_INFO_PT[item.kind] || "";
+    const hyps = item.hypotheses || [];
+    const leftRecs = item.left_records || [];
+    const rightRecs = item.right_records || [];
+
+    const headTr = el("tr", "row-case");
+    headTr.appendChild(el("td", "col-date", primaryDateForRecords(leftRecs, rightRecs)));
+
+    const lSum = summarizeSideRecords(leftRecs);
+    const rSum = summarizeSideRecords(rightRecs);
+    headTr.appendChild(buildTextCell(lSum.text, lSum.title, false));
+    headTr.appendChild(buildTextCell(rSum.text, rSum.title, false));
+
+    const statusTd = el(
+      "td",
+      "col-status status-warn",
+      ambLabel ? "Revisão · " + ambLabel : "Revisão"
     );
-    head.appendChild(badges);
-    head.appendChild(el("span", "mono", "Linha " + item.row_number));
-    card.appendChild(head);
-    const detail =
-      "Motivo: " + item.error_code + (item.field_name ? " (campo: " + item.field_name + ")" : "");
-    card.appendChild(el("p", "field-help", detail));
-    return card;
+    statusTd.title = item.kind || "";
+    headTr.appendChild(statusTd);
+
+    const primaryAmt =
+      leftRecs.length === 1
+        ? leftRecs[0].amount_formatted
+        : rightRecs.length === 1
+          ? rightRecs[0].amount_formatted
+          : "—";
+    headTr.appendChild(
+      el("td", "col-num" + (isNegativeFormatted(primaryAmt) ? " val-neg" : ""), primaryAmt || "—")
+    );
+    headTr.appendChild(
+      el("td", "col-action cell-muted", hyps.length > 0 ? hyps.length + " opções" : "")
+    );
+    tbody.appendChild(headTr);
+
+    hyps.forEach(function (hyp, idx) {
+      const selected = isHypothesisSelected(hyp);
+      const exp = hyp.explanation || {};
+      const hLeft = hyp.left_records || [];
+      const hRight = hyp.right_records || [];
+      const hTr = el("tr", "row-hyp" + (selected ? " is-selected" : ""));
+
+      hTr.appendChild(el("td", "col-date", primaryDateForRecords(hLeft, hRight)));
+
+      const hlSum = summarizeSideRecords(hLeft);
+      const hrSum = summarizeSideRecords(hRight);
+      hTr.appendChild(buildTextCell(hlSum.text, hlSum.title, false));
+      hTr.appendChild(buildTextCell(hrSum.text, hrSum.title, false));
+
+      const optLabel =
+        "Opção " + (idx + 1) + (hyp.cardinality && hyp.cardinality !== "1:1" ? " · " + hyp.cardinality : "");
+      const optTd = el("td", "col-status cell-muted", optLabel);
+      if (exp.equation) {
+        optTd.title = exp.equation;
+      }
+      hTr.appendChild(optTd);
+
+      const valStr = exp.right_total_formatted || "—";
+      hTr.appendChild(
+        el("td", "col-num" + (isNegativeFormatted(valStr) ? " val-neg" : ""), valStr)
+      );
+
+      const actTd = el("td", "col-action");
+      const pickBtn = el(
+        "button",
+        "btn-seg btn-row" + (selected ? " is-selected" : ""),
+        selected ? "Selecionada" : "Escolher"
+      );
+      pickBtn.type = "button";
+      pickBtn.setAttribute("aria-pressed", selected ? "true" : "false");
+      pickBtn.addEventListener("click", function () {
+        toggleHypothesisSelection(hyp);
+      });
+      actTd.appendChild(pickBtn);
+      hTr.appendChild(actTd);
+
+      tbody.appendChild(hTr);
+    });
+  }
+
+  function appendUnmatchedRow(tbody, item) {
+    const tr = el("tr", "");
+    const isAckApplied = item.reason_code === "MANUAL_ACKNOWLEDGED";
+    const ptReason = UNMATCHED_REASON_PT[item.reason_code] || UNMATCHED_REASON_PT.UNSPECIFIED;
+    const human = formatDescriptionCounterparty(item.description, item.counterparty);
+    const visibleDesc = human || cleanVisibleFallbackId(item.record_id);
+    const descTitle = [human, item.record_id].filter(Boolean).join(" · ");
+
+    // Data
+    tr.appendChild(el("td", "col-date", item.date || "—"));
+
+    // Planilha / ERP & Extrato
+    if (item.side === "LEFT") {
+      tr.appendChild(buildTextCell(visibleDesc, descTitle, false));
+      tr.appendChild(buildTextCell("—", ptReason, true));
+    } else {
+      tr.appendChild(buildTextCell("—", ptReason, true));
+      tr.appendChild(buildTextCell(visibleDesc, descTitle, false));
+    }
+
+    // Status
+    const statusText = isAckApplied ? "Reconhecido" : ptReason;
+    const statusTd = el(
+      "td",
+      "col-status " + (isAckApplied ? "status-ok" : "status-neg"),
+      statusText
+    );
+    statusTd.title = item.reason_code || "";
+    tr.appendChild(statusTd);
+
+    // Valor
+    const valStr = item.amount_formatted || "—";
+    tr.appendChild(
+      el("td", "col-num" + (isNegativeFormatted(valStr) ? " val-neg" : ""), valStr)
+    );
+
+    // Action
+    const actTd = el("td", "col-action");
+    if (!isAckApplied) {
+      const selected = isUnmatchedAckSelected(item.side, item.record_id);
+      const ackBtn = el(
+        "button",
+        "btn-seg btn-row" + (selected ? " is-selected" : ""),
+        selected ? "Marcado" : "Reconhecer"
+      );
+      ackBtn.type = "button";
+      ackBtn.setAttribute("aria-pressed", selected ? "true" : "false");
+      ackBtn.addEventListener("click", function () {
+        toggleUnmatchedAck(item.side, item.record_id);
+      });
+      actTd.appendChild(ackBtn);
+    }
+    tr.appendChild(actTd);
+
+    tbody.appendChild(tr);
+  }
+
+  function appendQuarantinedRow(tbody, item) {
+    const tr = el("tr", "");
+    tr.appendChild(el("td", "col-date", "Linha " + item.row_number));
+
+    const detail = item.error_code + (item.field_name ? " · " + item.field_name : "");
+    if (item.side === "LEFT") {
+      tr.appendChild(buildTextCell(detail, detail, true));
+      tr.appendChild(el("td", "cell-muted", "—"));
+    } else {
+      tr.appendChild(el("td", "cell-muted", "—"));
+      tr.appendChild(buildTextCell(detail, detail, true));
+    }
+
+    tr.appendChild(el("td", "col-status status-neg", "Quarentena"));
+    tr.appendChild(el("td", "col-num cell-muted", "—"));
+    tr.appendChild(el("td", "col-action", ""));
+    tbody.appendChild(tr);
   }
 
   function renderResultsList() {
@@ -1063,23 +1292,35 @@
       return;
     }
 
-    const fragment = document.createDocumentFragment();
+    const table = el("table", "data-table");
+    const thead = el("thead", "");
+    const headRow = el("tr", "");
+    const cols = [
+      { label: "Data", cls: "" },
+      { label: "Planilha / ERP", cls: "" },
+      { label: "Extrato", cls: "" },
+      { label: "Status", cls: "" },
+      { label: "Valor", cls: "col-num" },
+      { label: "", cls: "col-action" },
+    ];
+    cols.forEach(function (c) {
+      headRow.appendChild(el("th", c.cls, c.label));
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = el("tbody", "");
     let shown = 0;
 
     if (state.activeTab === "all" || state.activeTab === "ambiguous") {
       data.ambiguous.forEach(function (item) {
-        const ambInfo = AMBIGUITY_INFO_PT[item.kind] || null;
-        const texts = [
-          item.case_id,
-          item.kind,
-          ambInfo ? ambInfo.badge : "",
-          ambInfo ? ambInfo.message : item.reason,
-        ];
+        const ambLabel = AMBIGUITY_INFO_PT[item.kind] || "";
+        const texts = [item.case_id, item.kind, ambLabel, item.reason || ""];
         (item.left_records || []).concat(item.right_records || []).forEach(function (r) {
-          texts.push(r.date, r.amount_formatted, r.description, r.counterparty || "");
+          texts.push(r.date, r.amount_formatted, r.description, r.counterparty || "", r.record_id);
         });
         if (matchesSearch(texts)) {
-          fragment.appendChild(renderAmbiguousCard(item));
+          appendAmbiguousRows(tbody, item);
           shown += 1;
         }
       });
@@ -1093,10 +1334,10 @@
           item.explanation ? item.explanation.equation : "",
         ];
         (item.left_records || []).concat(item.right_records || []).forEach(function (r) {
-          texts.push(r.date, r.amount_formatted, r.description, r.counterparty || "");
+          texts.push(r.date, r.amount_formatted, r.description, r.counterparty || "", r.record_id);
         });
         if (matchesSearch(texts)) {
-          fragment.appendChild(renderConfirmedCard(item));
+          appendConfirmedRows(tbody, item);
           shown += 1;
         }
       });
@@ -1116,7 +1357,7 @@
           ptReason,
         ];
         if (matchesSearch(texts)) {
-          fragment.appendChild(renderUnmatchedCard(item));
+          appendUnmatchedRow(tbody, item);
           shown += 1;
         }
       });
@@ -1124,19 +1365,26 @@
 
     if (state.activeTab === "all" || state.activeTab === "quarantined") {
       data.quarantined.forEach(function (item) {
-        const texts = [item.side, String(item.row_number), item.error_code, item.field_name || ""];
+        const texts = [
+          item.side,
+          String(item.row_number),
+          item.error_code,
+          item.field_name || "",
+        ];
         if (matchesSearch(texts)) {
-          fragment.appendChild(renderQuarantinedCard(item));
+          appendQuarantinedRow(tbody, item);
           shown += 1;
         }
       });
     }
 
     if (shown === 0) {
-      container.appendChild(el("div", "empty-state", "Nenhum item corresponde ao filtro atual."));
-    } else {
-      container.appendChild(fragment);
+      container.appendChild(el("div", "empty-state", "Nenhum lançamento encontrado."));
+      return;
     }
+
+    table.appendChild(tbody);
+    container.appendChild(table);
   }
 
   function renderAudit(data) {
@@ -1144,12 +1392,12 @@
     grid.replaceChildren();
     const audit = data.audit || {};
     const rows = [
-      ["Versão do motor", audit.engine_version],
-      ["Versão do schema", audit.schema_version],
+      ["Motor", audit.engine_version],
+      ["Schema", audit.schema_version],
       ["Seed", String(audit.seed)],
-      ["Config fingerprint (SHA-256)", audit.config_fingerprint],
-      ["Planilha / ERP (SHA-256)", audit.left_source_sha256 || "—"],
-      ["Extrato bancário (SHA-256)", audit.right_source_sha256 || "—"],
+      ["Config SHA-256", audit.config_fingerprint],
+      ["Planilha SHA-256", audit.left_source_sha256 || "—"],
+      ["Extrato SHA-256", audit.right_source_sha256 || "—"],
     ];
     rows.forEach(function (pair) {
       const box = el("div", "audit-item");
@@ -1165,7 +1413,7 @@
     }
     renderFinancialSummary(state.lastResult);
     updateTabCounts(state.lastResult);
-    renderReviewBar();
+    updateFooter();
     renderResultsList();
     renderAudit(state.lastResult);
   }
@@ -1190,8 +1438,17 @@
         URL.revokeObjectURL(objectUrl);
       }, 1000);
     } catch (err) {
-      showAlert("Falha ao baixar arquivo", err.message, false);
+      showAlert("Falha ao exportar", err.message, false);
     }
+  }
+
+  function exportHtmlReport() {
+    byId("export-menu").open = false;
+    downloadEndpoint(
+      "/api/export/html",
+      { redact_pii: byId("export-redact-pii").checked },
+      "relatorio-lastro.html"
+    );
   }
 
   function wireDropzone(slot) {
@@ -1233,6 +1490,16 @@
     });
     byId(slot + "-amount-mode").addEventListener("change", function () {
       toggleAmountModeFields(slot);
+      markSettingsModified();
+    });
+
+    const colsBtn = byId("btn-cols-" + slot);
+    const colsPanel = byId("panel-cols-" + slot);
+    colsBtn.addEventListener("click", function () {
+      const opening = colsPanel.hidden;
+      colsPanel.hidden = !opening;
+      colsBtn.classList.toggle("is-active", opening);
+      colsBtn.setAttribute("aria-expanded", opening ? "true" : "false");
     });
   }
 
@@ -1241,6 +1508,60 @@
     wireDropzone("right");
 
     byId("global-alert-close").addEventListener("click", hideAlert);
+
+    // Settings drawer toggle (closed by default)
+    byId("btn-toggle-settings").addEventListener("click", function () {
+      const opening = byId("settings-drawer").hidden;
+      setSettingsOpen(opening);
+    });
+    byId("btn-close-settings").addEventListener("click", function () {
+      setSettingsOpen(false);
+    });
+
+    // Files toggle on results view
+    byId("btn-toggle-files").addEventListener("click", function () {
+      const opening = byId("upload-section").hidden;
+      setFilesOpen(opening);
+    });
+
+    // Advanced rules sub-toggle inside Configurações
+    const advBtn = byId("btn-advanced");
+    const advPanel = byId("panel-advanced");
+    advBtn.addEventListener("click", function () {
+      const opening = advPanel.hidden;
+      advPanel.hidden = !opening;
+      advBtn.classList.toggle("is-active", opening);
+      advBtn.setAttribute("aria-expanded", opening ? "true" : "false");
+    });
+
+    // Mark settings indicator dot when any setting input inside Configurações changes
+    const settingsDrawer = byId("settings-drawer");
+    settingsDrawer.addEventListener("change", function (ev) {
+      if (ev.target && ev.target.type !== "file") {
+        markSettingsModified();
+      }
+    });
+    settingsDrawer.addEventListener("input", function (ev) {
+      if (ev.target && ev.target.type !== "file") {
+        markSettingsModified();
+      }
+    });
+
+    // Close Exportar popover on outside click; close drawer/popover on Escape
+    document.addEventListener("click", function (ev) {
+      const exportMenu = byId("export-menu");
+      if (exportMenu.open && !exportMenu.contains(ev.target)) {
+        exportMenu.open = false;
+      }
+    });
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        byId("export-menu").open = false;
+        if (!byId("settings-drawer").hidden) {
+          setSettingsOpen(false);
+        }
+      }
+    });
 
     byId("input-config").addEventListener("change", function (ev) {
       if (ev.target.files && ev.target.files.length > 0) {
@@ -1261,7 +1582,6 @@
       const cfg = state.presets[presetId];
       if (cfg) {
         applyConfigToForm(cfg);
-        byId("shortcut-status").textContent = "Preset aplicado: " + presetId;
       }
     });
 
@@ -1272,22 +1592,43 @@
         fixedText: "0,00",
       });
       renderFeeRules();
+      markSettingsModified();
     });
 
-    byId("btn-reconcile").addEventListener("click", runReconcile);
+    // Primary footer button: Conciliar / Aplicar revisões / Reconferir / Exportar HTML
+    byId("btn-reconcile").addEventListener("click", function () {
+      const hasResult = Boolean(state.lastResult);
+      const pending = totalPendingDecisions();
+      if (hasResult && !(state.decisionsDirty && pending > 0) && !state.dirtyConfig) {
+        exportHtmlReport();
+      } else {
+        runReconcile();
+      }
+    });
 
     byId("btn-review-clear").addEventListener("click", function () {
       state.activeDecisions = { confirm: [], acknowledge_unmatched: [] };
-      renderReviewBar();
+      state.decisionsDirty = false;
+      if (state.lastResult) {
+        state.dirtyConfig = true;
+      }
+      updateFooter();
       renderResultsList();
     });
 
-    byId("btn-review-apply").addEventListener("click", runReconcile);
+    byId("btn-review-note").addEventListener("click", function () {
+      const fields = byId("review-fields");
+      const btn = byId("btn-review-note");
+      const opening = fields.hidden;
+      fields.hidden = !opening;
+      btn.classList.toggle("is-active", opening);
+      btn.setAttribute("aria-expanded", opening ? "true" : "false");
+    });
 
-    document.querySelectorAll(".tab-btn").forEach(function (btn) {
+    document.querySelectorAll(".seg-btn").forEach(function (btn) {
       btn.addEventListener("click", function () {
         state.activeTab = btn.getAttribute("data-tab") || "all";
-        document.querySelectorAll(".tab-btn").forEach(function (b) {
+        document.querySelectorAll(".seg-btn").forEach(function (b) {
           const active = b === btn;
           b.classList.toggle("is-active", active);
           b.setAttribute("aria-selected", active ? "true" : "false");
@@ -1301,15 +1642,10 @@
       renderResultsList();
     });
 
-    byId("btn-export-html").addEventListener("click", function () {
-      downloadEndpoint(
-        "/api/export/html",
-        { redact_pii: byId("export-redact-pii").checked },
-        "relatorio-lastro.html"
-      );
-    });
+    byId("btn-export-html").addEventListener("click", exportHtmlReport);
 
     byId("btn-export-csv").addEventListener("click", function () {
+      byId("export-menu").open = false;
       downloadEndpoint(
         "/api/export/csv",
         { redact_pii: byId("export-redact-pii").checked },
@@ -1318,20 +1654,22 @@
     });
 
     byId("btn-export-decisions").addEventListener("click", function () {
+      byId("export-menu").open = false;
       try {
         const full = collectConfigPayload(true);
         downloadEndpoint("/api/export/decisions", full.decisions, "decisions.json");
       } catch (err) {
-        showAlert("Não foi possível exportar revisões", err.message, false);
+        showAlert("Falha ao exportar JSON", err.message, false);
       }
     });
 
     byId("btn-export-toml").addEventListener("click", function () {
+      byId("export-menu").open = false;
       try {
         const full = collectConfigPayload(false);
         downloadEndpoint("/api/export/toml", full, "lastro.toml");
       } catch (err) {
-        showAlert("Não foi possível exportar lastro.toml", err.message, false);
+        showAlert("Falha ao exportar TOML", err.message, false);
       }
     });
 
@@ -1344,7 +1682,8 @@
     } catch (_err) {
       // Health check is advisory on boot
     }
-    updateReconcileAvailability();
+    updateTopContext();
+    updateFooter();
   }
 
   document.addEventListener("DOMContentLoaded", init);

@@ -183,7 +183,7 @@ wheels = [
 
 [[package]]
 name = "lastro"
-version = "1.3.0"
+version = "1.3.1"
 source = { editable = "." }
 
 [package.dev-dependencies]

@@ -105,7 +105,7 @@ class TestCliRun:
         assert "2026-01-15" in html_text
         assert "2026-01-20" in html_text
         assert "BRL 50,00" in html_text
-        assert "privacidade: ativa (texto livre oculto)" in html_text
+        assert "Privacidade ativa" in html_text
         # Default redact_pii=True suppresses free-text descriptions and counterparties everywhere
         assert "PIX RECEBIDO LOJA A" not in html_text
         assert "TARIFA EXTRATO" not in html_text
@@ -142,7 +142,8 @@ class TestCliRun:
         html_visible = html_out.read_text(encoding="utf-8")
         assert "PIX RECEBIDO LOJA A" in html_visible
         assert "TARIFA EXTRATO" in html_visible
-        assert "privacidade: ativa (texto livre oculto)" not in html_visible
+        assert "Privacidade ativa" not in html_visible
+        assert "Texto completo" in html_visible
 
     def test_run_with_fee_rule_reconciles_d_plus_2_mdr_pair(
         self,
@@ -1227,7 +1228,7 @@ class TestCliOfxAndBudgets:
         assert cap_def.err == ""
 
         html_def_raw = html_default.read_text(encoding="utf-8")
-        assert "privacidade: ativa (texto livre oculto)" in html_def_raw
+        assert "Privacidade ativa" in html_def_raw
         # Financial/technical fields remain intact
         assert "BRL 1.000,00" in html_def_raw
         assert "BRL 972,10" in html_def_raw
@@ -1285,7 +1286,8 @@ class TestCliOfxAndBudgets:
         assert cap_vis.err == ""
 
         html_vis_raw = html_opt_out.read_text(encoding="utf-8")
-        assert "privacidade: ativa (texto livre oculto)" not in html_vis_raw
+        assert "Privacidade ativa" not in html_vis_raw
+        assert "Texto completo" in html_vis_raw
         assert "MARIA APARECIDA DA SILVA" in html_vis_raw
         assert xss_img not in html_vis_raw
         assert xss_script not in html_vis_raw

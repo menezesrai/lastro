@@ -53,6 +53,25 @@ _CARDINALITY_LABELS: dict[MatchCardinality, str] = {
     MatchCardinality.ONE_TO_MANY: "1:N",
 }
 
+_AMBIGUITY_KIND_PT: dict[str, str] = {
+    "TIE_WITHIN_EPSILON": "Empate de custo",
+    "COMPETING_HYPOTHESES": "Combinações concorrentes",
+    "SEARCH_BUDGET_EXCEEDED": "Limite de busca",
+    "STRONG_KEY_CONFLICT": "Conflito de chave",
+}
+
+_UNMATCHED_REASON_PT: dict[UnmatchedReasonCode, str] = {
+    UnmatchedReasonCode.NO_CANDIDATE_IN_WINDOW: "Sem par na janela",
+    UnmatchedReasonCode.OUTSIDE_DATE_WINDOW: "Fora da janela",
+    UnmatchedReasonCode.AMOUNT_OUTSIDE_TOLERANCE: "Fora da tolerância",
+    UnmatchedReasonCode.CURRENCY_MISMATCH: "Moeda distinta",
+    UnmatchedReasonCode.FEE_OUTSIDE_RANGE: "Taxa fora da faixa",
+    UnmatchedReasonCode.BLOCKED_BY_CONFIRMED_PEER: "Par já confirmado",
+    UnmatchedReasonCode.COMPONENT_BUDGET_EXCEEDED: "Lote acima do limite",
+    UnmatchedReasonCode.MANUAL_ACKNOWLEDGED: "Reconhecido",
+    UnmatchedReasonCode.UNSPECIFIED: "Sem vínculo",
+}
+
 
 @dataclass(frozen=True, slots=True)
 class HtmlExportOptions:
@@ -380,100 +399,74 @@ def _compute_financial_summary(
 
 
 def _render_financial_summary_html(summary_rows: Sequence[dict[str, JsonValue]]) -> str:
-    """Render the static per-currency Financial Summary section below the count cards."""
+    """Render a clean, borderless typographic financial summary strip per currency."""
     if not summary_rows:
         return ""
     blocks: list[str] = []
     for row in summary_rows:
-        curr = _esc(str(row["currency"]))
         c_groups = row["confirmed_groups"]
         c_left = _esc(str(row["confirmed_left_formatted"]))
         c_right = _esc(str(row["confirmed_right_formatted"]))
         c_fee = _esc(str(row["confirmed_fee_formatted"]))
         c_res = _esc(str(row["confirmed_residual_formatted"]))
         c_adj_minor = row["confirmed_adjustment_minor"]
-        adj_extra = (
-            f' · Ajuste <span class="mono">{_esc(str(row["confirmed_adjustment_formatted"]))}'
-            "</span>"
-            if isinstance(c_adj_minor, int) and c_adj_minor != 0
-            else ""
-        )
+        right_neg_cls = " is-neg" if "-" in str(row["confirmed_right_formatted"]) else ""
+
+        meta_parts: list[str] = [
+            f"<span>Confirmados ({c_groups}) · Bruto {c_left}</span>",
+            f"<span>Taxas {c_fee}</span>",
+            f"<span>Residual {c_res}</span>",
+        ]
+        if isinstance(c_adj_minor, int) and c_adj_minor != 0:
+            adj_fmt = _esc(str(row["confirmed_adjustment_formatted"]))
+            meta_parts.append(f"<span>Ajuste {adj_fmt}</span>")
 
         amb_complete = bool(row["ambiguous_complete"])
         amb_l_cnt = row["ambiguous_left_count"]
         amb_r_cnt = row["ambiguous_right_count"]
-        if amb_complete or (
+        if (
             isinstance(amb_l_cnt, int)
             and isinstance(amb_r_cnt, int)
             and (amb_l_cnt > 0 or amb_r_cnt > 0)
         ):
             a_left = _esc(str(row["ambiguous_left_formatted"]))
             a_right = _esc(str(row["ambiguous_right_formatted"]))
-            amb_note = "" if amb_complete else ' <span class="muted">(parcial)</span>'
-            amb_body = (
-                f'<div class="fin-line">Esquerda: <span class="mono strong">{a_left}</span></div>'
-                f'<div class="fin-line">Direita: <span class="mono strong">{a_right}</span>'
-                f"{amb_note}</div>"
+            amb_note = "" if amb_complete else " (parcial)"
+            meta_parts.append(
+                f'<span class="summary-warn">Revisão {a_left} · D {a_right}{amb_note}</span>'
             )
-        else:
-            amb_body = '<div class="fin-line muted">Valores indisponíveis sem registros</div>'
 
-        unm_complete = bool(row["unmatched_complete"])
         unm_l_cnt = row["unmatched_left_count"]
         unm_r_cnt = row["unmatched_right_count"]
         ack_cnt = row["unmatched_acknowledged_count"]
-        if unm_complete or (
+        if (
             isinstance(unm_l_cnt, int)
             and isinstance(unm_r_cnt, int)
             and (unm_l_cnt > 0 or unm_r_cnt > 0)
         ):
             u_left = _esc(str(row["unmatched_left_formatted"]))
             u_right = _esc(str(row["unmatched_right_formatted"]))
-            ack_html = ""
+            meta_parts.append(
+                f'<span class="summary-neg">Sem vínculo E {u_left} · D {u_right}</span>'
+            )
             if isinstance(ack_cnt, int) and ack_cnt > 0:
                 ack_l = _esc(str(row["unmatched_acknowledged_left_formatted"]))
                 ack_r = _esc(str(row["unmatched_acknowledged_right_formatted"]))
-                ack_html = (
-                    f'<div class="fin-sub">Reconhecidos manualmente: '
-                    f'<span class="strong">{ack_cnt}</span> '
-                    f'(E <span class="mono">{ack_l}</span> · '
-                    f'D <span class="mono">{ack_r}</span>)</div>'
+                meta_parts.append(
+                    f"<span>Reconhecidos manualmente: {ack_cnt} (E {ack_l} · D {ack_r})</span>"
                 )
-            unm_body = (
-                f'<div class="fin-line">Esquerda: <span class="mono strong">{u_left}</span></div>'
-                f'<div class="fin-line">Direita: <span class="mono strong">{u_right}</span></div>'
-                f"{ack_html}"
-            )
-        else:
-            unm_body = '<div class="fin-line muted">Valores indisponíveis sem registros</div>'
 
+        joined_meta = '<span class="summary-sep" aria-hidden="true">·</span>'.join(meta_parts)
         blocks.append(
-            '<div class="fin-currency-block">'
-            f'<div class="fin-currency-head"><span class="badge badge-neutral mono">{curr}</span>'
-            f'<span class="muted">{c_groups} grupo(s) confirmado(s)</span></div>'
-            '<div class="fin-grid">'
-            '<div class="fin-card is-confirmed">'
-            '<div class="kpi-label">Confirmados</div>'
-            f'<div class="fin-line">Esquerda: <span class="mono strong">{c_left}</span></div>'
-            f'<div class="fin-line">Direita: <span class="mono strong">{c_right}</span></div>'
-            f'<div class="fin-sub">Taxas: <span class="mono">{c_fee}</span>'
-            f' · Residual: <span class="mono">{c_res}</span>{adj_extra}</div>'
-            "</div>"
-            '<div class="fin-card is-ambiguous">'
-            '<div class="kpi-label">Em revisão (registros únicos)</div>'
-            f"{amb_body}"
-            "</div>"
-            '<div class="fin-card is-unmatched">'
-            '<div class="kpi-label">Sem vínculo (órfãos)</div>'
-            f"{unm_body}"
-            "</div>"
-            "</div>"
+            '<div class="summary-line">'
+            f'<span class="summary-total{right_neg_cls}">{c_right}</span>'
+            f'<div class="summary-meta">{joined_meta}</div>'
             "</div>"
         )
 
     return (
-        '<section class="financial-summary" aria-label="Resumo Financeiro">\n'
-        '<h2 class="summary-panel-title">Resumo Financeiro</h2>\n'
+        '<section class="summary-strip" aria-label="Resumo Financeiro">\n'
+        '<span class="sr-only">Resumo Financeiro</span>\n'
         f'{"".join(blocks)}\n'
         "</section>\n"
     )
@@ -794,6 +787,12 @@ def _serialize_record_enrichment(
     return enrichment
 
 
+def _render_trunc_id(display_id: str, extra_cls: str = "") -> str:
+    esc_id = _esc(display_id)
+    cls = f"id-trunc mono {extra_cls}".strip() if extra_cls else "id-trunc mono"
+    return f'<span class="{cls}" title="{esc_id}">{esc_id}</span>'
+
+
 def _render_static_side_records(
     side: Side,
     raw_ids: Sequence[str],
@@ -804,7 +803,7 @@ def _render_static_side_records(
     trusted_record_ids: frozenset[str],
 ) -> str:
     if not raw_ids:
-        return '<span class="mono">—</span>'
+        return '<span class="muted">—</span>'
     side_label = "Registros da esquerda" if side is Side.LEFT else "Registros da direita"
     display_ids = [
         _resolve_display_id(
@@ -818,23 +817,25 @@ def _render_static_side_records(
     ]
     has_any_enrichment = any(f"{side.value}:{did}" in enrichment for did in display_ids)
     if not has_any_enrichment:
-        return f'<span class="mono">{", ".join(_esc(did) for did in display_ids)}</span>'
+        return ", ".join(_render_trunc_id(did) for did in display_ids)
 
     items_html: list[str] = []
     for did in display_ids:
         rec = enrichment.get(f"{side.value}:{did}")
         if rec is None:
-            items_html.append(f'<li class="record-item"><span class="mono">{_esc(did)}</span></li>')
+            items_html.append(f'<li class="record-item">{_render_trunc_id(did)}</li>')
             continue
         bdate_str = str(rec.get("booking_date") or "")
         bdate = _esc(bdate_str)
         vdate_val = rec.get("value_date")
         vdate_html = (
-            f' <span class="record-vdate mono">(val. {_esc(str(vdate_val))})</span>'
+            f' <span class="record-vdate">(val. {_esc(str(vdate_val))})</span>'
             if isinstance(vdate_val, str) and vdate_val and vdate_val != bdate_str
             else ""
         )
-        amt = _esc(str(rec.get("amount_formatted") or ""))
+        amt_raw = str(rec.get("amount_formatted") or "")
+        amt = _esc(amt_raw)
+        neg_cls = " val-neg" if "-" in amt_raw else ""
         desc_val = rec.get("description")
         desc_html = (
             f'<div class="record-desc">{_esc(str(desc_val))}</div>'
@@ -843,19 +844,19 @@ def _render_static_side_records(
         )
         cp_val = rec.get("counterparty")
         cp_html = (
-            f'<div class="record-cp">Contraparte: {_esc(str(cp_val))}</div>'
+            f'<div class="record-cp">{_esc(str(cp_val))}</div>'
             if isinstance(cp_val, str) and cp_val
             else ""
         )
         items_html.append(
             '<li class="record-item">'
             '<div class="record-item-top">'
-            f'<span class="record-date mono">{bdate}{vdate_html}</span>'
-            f'<span class="record-amount mono">{amt}</span>'
+            f'<span class="record-date tabular">{bdate}{vdate_html}</span>'
+            f'<span class="record-amount tabular{neg_cls}">{amt}</span>'
             "</div>"
             f"{desc_html}"
             f"{cp_html}"
-            f'<div class="record-id-sub mono">{_esc(did)}</div>'
+            f'<div class="record-id-sub">{_render_trunc_id(did)}</div>'
             "</li>"
         )
     return f'<ul class="record-list" aria-label="{side_label}">{"".join(items_html)}</ul>'
@@ -872,16 +873,31 @@ def _render_static_fallback_sections(
     redact_pii: bool,
     trusted_record_ids: frozenset[str],
 ) -> str:
-    """Render initial escaped HTML items so the report is readable even without JS."""
+    """Render initial escaped tabular HTML so the report is readable even without JS."""
     blocks: list[str] = []
 
     if confirmed:
-        cards: list[str] = []
+        rows: list[str] = []
         for dec in confirmed:
-            dec_id = _esc(_clean_identifier(dec.decision_id, redact_pii=redact_pii))
+            dec_id = _clean_identifier(dec.decision_id, redact_pii=redact_pii)
             card_label = _esc(_CARDINALITY_LABELS[dec.cardinality])
             rule = _esc(_clean_text(dec.rule_name, redact_pii=redact_pii))
             eq = _esc(format_amount_equation(dec.explanation))
+            right_amt = _esc(
+                format_minor_currency(
+                    dec.explanation.right_total_minor, dec.explanation.currency
+                )
+            )
+            fee_amt = (
+                _esc(
+                    format_minor_currency(
+                        dec.explanation.fee_minor, dec.explanation.currency
+                    )
+                )
+                if dec.explanation.fee_minor != 0
+                else "—"
+            )
+            neg_cls = " val-neg" if dec.explanation.right_total_minor < 0 else ""
             left_html = _render_static_side_records(
                 Side.LEFT,
                 dec.left_ids,
@@ -898,43 +914,48 @@ def _render_static_fallback_sections(
                 redact_pii=redact_pii,
                 trusted_record_ids=trusted_record_ids,
             )
-            ev_html = ""
-            if dec.evidence:
-                ev_tags = "".join(
-                    f'<span class="chip">{_esc(_clean_text(e, redact_pii=redact_pii))}</span>'
-                    for e in dec.evidence
+            ev_title = (
+                _esc(
+                    " · ".join(
+                        _clean_text(e, redact_pii=redact_pii) for e in dec.evidence
+                    )
                 )
-                ev_html = f'<div class="chips">{ev_tags}</div>'
-            cards.append(
-                '<article class="item-card status-confirmed">'
-                '<div class="item-head">'
-                f'<span class="mono strong">{dec_id}</span>'
-                '<div class="badges">'
-                f'<span class="badge badge-confirmed">{card_label}</span>'
-                f'<span class="badge badge-neutral">{rule}</span>'
-                f'<span class="badge badge-neutral">custo {dec.cost_units}</span>'
-                "</div></div>"
-                f'<div class="equation mono">{eq}</div>'
-                '<div class="sides-grid">'
-                f'<div><span class="field-label">Esquerda</span>{left_html}</div>'
-                f'<div><span class="field-label">Direita</span>{right_html}</div>'
-                "</div>"
-                f"{ev_html}"
-                "</article>"
+                if dec.evidence
+                else ""
+            )
+            eq_title_attr = f' title="{ev_title}"' if ev_title else ""
+            rows.append(
+                "<tr>"
+                "<td>"
+                f'<div class="status-ok">Confirmado · {card_label}</div>'
+                f'<div class="cell-sub">{_render_trunc_id(dec_id)} · {rule}</div>'
+                "</td>"
+                f"<td>{left_html}</td>"
+                f"<td>{right_html}</td>"
+                f'<td{eq_title_attr}><div class="mono cell-eq">{eq}</div></td>'
+                f'<td class="col-num muted">{fee_amt}</td>'
+                f'<td class="col-num strong{neg_cls}">{right_amt}</td>'
+                "</tr>"
             )
         blocks.append(
             '<section class="report-section">'
-            f'<h2 class="section-title">Confirmados ({len(confirmed)})</h2>'
-            f'<div class="card-list">{"".join(cards)}</div>'
+            f'<div class="section-head"><span>Confirmados</span>'
+            f'<span class="muted tabular">{len(confirmed)}</span></div>'
+            '<div class="table-wrap"><table class="data-table"><thead><tr>'
+            "<th>Status</th><th>Planilha / ERP</th><th>Extrato</th>"
+            '<th>Equação</th><th class="col-num">Taxa</th><th class="col-num">Valor</th>'
+            f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             "</section>"
         )
 
     if ambiguous:
-        cards = []
+        rows = []
         for case in ambiguous:
-            case_id = _esc(_clean_identifier(case.case_id, redact_pii=redact_pii))
-            kind = _esc(case.kind.value)
-            reason = _esc(_clean_text(case.reason, redact_pii=redact_pii))
+            case_id = _clean_identifier(case.case_id, redact_pii=redact_pii)
+            kind_raw = case.kind.value
+            kind_pt = _esc(_AMBIGUITY_KIND_PT.get(kind_raw, "Revisão"))
+            reason_clean = _clean_text(case.reason, redact_pii=redact_pii)
+            kind_title = _esc(f"{kind_raw}: {reason_clean}" if reason_clean else kind_raw)
             left_html = _render_static_side_records(
                 Side.LEFT,
                 case.left_ids,
@@ -955,7 +976,18 @@ def _render_static_fallback_sections(
                 case.hypotheses,
                 key=lambda h: (h.cost_units, h.left_ids, h.right_ids, h.rule_name),
             )
-            hyp_rows: list[str] = []
+            rows.append(
+                '<tr class="row-case">'
+                "<td>"
+                f'<div class="status-warn" title="{kind_title}">Revisão · {kind_pt}</div>'
+                f'<div class="cell-sub">{_render_trunc_id(case_id)}</div>'
+                "</td>"
+                f"<td>{left_html}</td>"
+                f"<td>{right_html}</td>"
+                f'<td class="muted" title="{kind_title}">{kind_pt}</td>'
+                f'<td class="col-action muted">{len(sorted_hyps)} opções</td>'
+                "</tr>"
+            )
             for idx, hyp in enumerate(sorted_hyps, start=1):
                 h_rule = _esc(_clean_text(hyp.rule_name, redact_pii=redact_pii))
                 h_card = _esc(_CARDINALITY_LABELS[hyp.cardinality])
@@ -995,58 +1027,36 @@ def _render_static_fallback_sections(
                     )
                     for item in hyp.right_ids
                 )
-                redacted_badge = (
-                    '<span class="badge badge-ambiguous">ID mascarado</span>'
-                    if h_redacted
-                    else ""
+                redacted_note = (
+                    ' <span class="status-warn">· ID mascarado</span>' if h_redacted else ""
                 )
-                hyp_rows.append(
-                    '<div class="hyp-item">'
-                    f'<div class="hyp-head"><span class="strong">Hipótese {idx}</span>'
-                    f'<span class="badge badge-neutral">{h_card}</span>'
-                    f'<span class="badge badge-neutral">{h_rule}</span>'
-                    f'<span class="badge badge-neutral">custo {hyp.cost_units}</span>'
-                    f"{redacted_badge}</div>"
-                    f'<div class="equation mono">{h_eq}</div>'
-                    '<div class="sides-grid hyp-sides">'
-                    f'<div><span class="field-label">Esquerda</span>{h_left_html}</div>'
-                    f'<div><span class="field-label">Direita</span>{h_right_html}</div>'
-                    "</div>"
-                    '<div class="hyp-actions">'
-                    '<button type="button" class="btn-select-hyp" aria-pressed="false">'
-                    "Escolher esta hipótese</button>"
+                rows.append(
+                    '<tr class="row-hyp">'
+                    "<td>"
+                    f'<div class="muted">Opção {idx} · {h_card}{redacted_note}</div>'
+                    f'<div class="cell-sub mono">{h_rule} · custo {hyp.cost_units}</div>'
+                    "</td>"
+                    f"<td>{h_left_html}</td>"
+                    f"<td>{h_right_html}</td>"
+                    f'<td><div class="mono cell-eq">{h_eq}</div></td>'
+                    '<td class="col-action">'
+                    '<div class="row-action-stack">'
+                    '<button type="button" class="btn-seg btn-row btn-select-hyp" '
+                    'aria-pressed="false">Escolher</button>'
                     '<input type="text" class="reason-input" '
-                    'placeholder="Motivo (opcional)" aria-label="Motivo (opcional)">'
+                    'placeholder="Motivo" aria-label="Motivo">'
                     "</div>"
-                    "</div>"
+                    "</td>"
+                    "</tr>"
                 )
-            hyp_block = (
-                f'<details class="hyp-details">'
-                f"<summary>Hipóteses concorrentes ({len(sorted_hyps)})</summary>"
-                f'<div class="hyp-list">{"".join(hyp_rows)}</div>'
-                "</details>"
-                if sorted_hyps
-                else '<p class="muted">Nenhuma hipótese enumerada para este caso.</p>'
-            )
-            cards.append(
-                '<article class="item-card status-ambiguous">'
-                '<div class="item-head">'
-                f'<span class="mono strong">{case_id}</span>'
-                '<div class="badges">'
-                f'<span class="badge badge-ambiguous">{kind}</span>'
-                "</div></div>"
-                f'<p class="item-reason">{reason}</p>'
-                '<div class="sides-grid">'
-                f'<div><span class="field-label">Esquerda</span>{left_html}</div>'
-                f'<div><span class="field-label">Direita</span>{right_html}</div>'
-                "</div>"
-                f"{hyp_block}"
-                "</article>"
-            )
         blocks.append(
             '<section class="report-section">'
-            f'<h2 class="section-title">Em revisão ({len(ambiguous)})</h2>'
-            f'<div class="card-list">{"".join(cards)}</div>'
+            f'<div class="section-head"><span>Revisão</span>'
+            f'<span class="muted tabular">{len(ambiguous)}</span></div>'
+            '<div class="table-wrap"><table class="data-table"><thead><tr>'
+            "<th>Caso / Opção</th><th>Planilha / ERP</th><th>Extrato</th>"
+            '<th>Detalhe</th><th class="col-action"></th>'
+            f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             "</section>"
         )
 
@@ -1066,13 +1076,18 @@ def _render_static_fallback_sections(
             for rec, did in zip(unmatched, unmatched_display_ids, strict=True)
         )
         show_desc_col = has_unmatched_enrichment and not redact_pii
-        rows: list[str] = []
+        rows = []
         for rec, did in zip(unmatched, unmatched_display_ids, strict=True):
-            rid = _esc(did)
-            side = _esc(rec.side.value)
-            reason_code = _esc(rec.reason_code.value)
-            nearest = (
-                _esc(
+            side_text = "Planilha" if rec.side is Side.LEFT else "Extrato"
+            side_raw = _esc(rec.side.value)
+            reason_code_raw = rec.reason_code.value
+            reason_pt = _esc(_UNMATCHED_REASON_PT.get(rec.reason_code, "Sem vínculo"))
+            detail_clean = _clean_text(rec.detail, redact_pii=redact_pii) if rec.detail else ""
+            reason_title = _esc(
+                f"{reason_code_raw}: {detail_clean}" if detail_clean else reason_code_raw
+            )
+            nearest_html = (
+                _render_trunc_id(
                     _resolve_display_id(
                         _opposite_side(rec.side),
                         rec.nearest_candidate_id,
@@ -1082,64 +1097,72 @@ def _render_static_fallback_sections(
                     )
                 )
                 if rec.nearest_candidate_id is not None
-                else "—"
+                else '<span class="muted">—</span>'
             )
-            detail = _esc(_clean_text(rec.detail, redact_pii=redact_pii)) if rec.detail else "—"
+            is_ack = rec.reason_code is UnmatchedReasonCode.MANUAL_ACKNOWLEDGED
+            reason_cls = "status-ok" if is_ack else "status-neg"
             action_cell = (
                 '<span class="badge badge-confirmed">Reconhecido</span>'
-                if rec.reason_code is UnmatchedReasonCode.MANUAL_ACKNOWLEDGED
+                if is_ack
                 else (
-                    '<button type="button" class="btn-ack" aria-pressed="false">'
-                    "Reconhecer</button>"
+                    '<button type="button" class="btn-seg btn-row btn-ack" '
+                    'aria-pressed="false">Reconhecer</button>'
                 )
             )
             if has_unmatched_enrichment:
                 info = enrichment.get(f"{rec.side.value}:{did}")
                 bdate = _esc(str(info.get("booking_date"))) if info else "—"
-                amt = _esc(str(info.get("amount_formatted"))) if info else "—"
+                amt_raw = str(info.get("amount_formatted")) if info else "—"
+                amt = _esc(amt_raw)
+                neg_cls = " val-neg" if "-" in amt_raw else ""
                 desc_td = ""
                 if show_desc_col:
                     desc_str = str(info.get("description") or "") if info else ""
                     cp_str = str(info.get("counterparty") or "") if info else ""
                     desc_cell = _esc(desc_str) if desc_str else "—"
                     if cp_str:
-                        desc_cell += f'<div class="record-cp">Contraparte: {_esc(cp_str)}</div>'
+                        desc_cell += f'<div class="cell-sub">{_esc(cp_str)}</div>'
                     desc_td = f"<td>{desc_cell}</td>"
                 rows.append(
                     "<tr>"
-                    f'<td class="mono">{rid}</td>'
-                    f'<td><span class="badge badge-unmatched">{side}</span></td>'
-                    f'<td class="mono nowrap">{bdate}</td>'
-                    f'<td class="mono strong nowrap">{amt}</td>'
+                    f'<td class="col-date">{bdate}</td>'
+                    f'<td title="{side_raw}">{side_text}</td>'
+                    f"<td>{_render_trunc_id(did)}</td>"
                     f"{desc_td}"
-                    f'<td class="mono">{reason_code}</td>'
-                    f'<td class="mono">{nearest}</td>'
-                    f"<td>{detail}</td>"
-                    f"<td>{action_cell}</td>"
+                    f'<td class="{reason_cls}" title="{reason_title}">{reason_pt}</td>'
+                    f'<td class="muted">{nearest_html}</td>'
+                    f'<td class="col-num strong{neg_cls}">{amt}</td>'
+                    f'<td class="col-action">{action_cell}</td>'
                     "</tr>"
                 )
             else:
                 rows.append(
                     "<tr>"
-                    f'<td class="mono">{rid}</td>'
-                    f'<td><span class="badge badge-unmatched">{side}</span></td>'
-                    f'<td class="mono">{reason_code}</td>'
-                    f'<td class="mono">{nearest}</td>'
-                    f"<td>{detail}</td>"
-                    f"<td>{action_cell}</td>"
+                    f'<td title="{side_raw}">{side_text}</td>'
+                    f"<td>{_render_trunc_id(did)}</td>"
+                    f'<td class="{reason_cls}" title="{reason_title}">{reason_pt}</td>'
+                    f'<td class="muted">{nearest_html}</td>'
+                    f'<td class="col-action">{action_cell}</td>'
                     "</tr>"
                 )
-        extra_headers = (
-            "<th>Data</th><th>Valor</th><th>Descrição</th>"
-            if show_desc_col
-            else ("<th>Data</th><th>Valor</th>" if has_unmatched_enrichment else "")
-        )
+        if has_unmatched_enrichment:
+            desc_th = "<th>Descrição</th>" if show_desc_col else ""
+            header_cols = (
+                f"<th>Data</th><th>Origem</th><th>Registro</th>{desc_th}"
+                '<th>Motivo</th><th>Mais próximo</th><th class="col-num">Valor</th>'
+                '<th class="col-action"></th>'
+            )
+        else:
+            header_cols = (
+                "<th>Origem</th><th>Registro</th><th>Motivo</th>"
+                '<th>Mais próximo</th><th class="col-action"></th>'
+            )
         blocks.append(
             '<section class="report-section">'
-            f'<h2 class="section-title">Sem vínculo ({len(unmatched)})</h2>'
+            f'<div class="section-head"><span>Sem vínculo</span>'
+            f'<span class="muted tabular">{len(unmatched)}</span></div>'
             '<div class="table-wrap"><table class="data-table"><thead><tr>'
-            f"<th>Registro</th><th>Lado</th>{extra_headers}<th>Motivo</th>"
-            "<th>Candidato mais próximo</th><th>Detalhe</th><th>Revisão</th>"
+            f"{header_cols}"
             f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             "</section>"
         )
@@ -1157,18 +1180,20 @@ def _render_static_fallback_sections(
             )
             rows.append(
                 "<tr>"
-                f'<td><span class="badge badge-quarantined">{q_side}</span></td>'
+                f'<td class="status-neg">{q_side}</td>'
                 f'<td class="mono">{q_src}</td>'
-                f'<td class="mono">{qrec.row_number}</td>'
+                f'<td class="col-num">{qrec.row_number}</td>'
                 f'<td class="mono">{q_err}</td>'
-                f'<td class="mono">{q_field}</td>'
+                f'<td class="mono muted">{q_field}</td>'
                 "</tr>"
             )
         blocks.append(
             '<section class="report-section">'
-            f'<h2 class="section-title">Quarentena ({len(quarantined)})</h2>'
+            f'<div class="section-head"><span>Quarentena</span>'
+            f'<span class="muted tabular">{len(quarantined)}</span></div>'
             '<div class="table-wrap"><table class="data-table"><thead><tr>'
-            "<th>Lado</th><th>Arquivo</th><th>Linha</th><th>Código de erro</th><th>Campo</th>"
+            '<th>Lado</th><th>Arquivo</th><th class="col-num">Linha</th>'
+            "<th>Erro</th><th>Campo</th>"
             f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             "</section>"
         )
@@ -1180,658 +1205,484 @@ def _render_static_fallback_sections(
 
 _CSS = """
 :root {
-  --bg: #f5f7fa;
-  --surface: #ffffff;
-  --surface-subtle: #f8fafc;
-  --border: #dce2ec;
-  --ink: #111827;
-  --muted: #4b5563;
-  --accent: #1d4ed8;
-  --confirmed-ink: #065f46;
-  --confirmed-bg: #ecfdf5;
-  --confirmed-border: #a7f3d0;
-  --ambiguous-ink: #92400e;
-  --ambiguous-bg: #fffbeb;
-  --ambiguous-border: #fcd34d;
-  --unmatched-ink: #1e3a8a;
-  --unmatched-bg: #eff6ff;
-  --unmatched-border: #bfdbfe;
-  --quarantined-ink: #991b1b;
-  --quarantined-bg: #fef2f2;
-  --quarantined-border: #fecaca;
+  --bg: #111214;
+  --surface: #16181c;
+  --surface-ctl: #15171b;
+  --hover: #1b1d22;
+  --border-bar: #22242a;
+  --border-grid: #23262d;
+  --border: #26282e;
+  --border-ctl: #2b2e36;
+  --text: #f0f2f5;
+  --text-2: #8b909a;
+  --text-3: #636872;
+  --seg-active-bg: #252e3c;
+  --seg-active-border: #6b88ad;
+  --seg-active-text: #f5f7fa;
+  --primary-bg: #f3f4f6;
+  --primary-hover: #ffffff;
+  --primary-text: #111214;
+  --brand: #2563eb;
+  --brand-dot: #60a5fa;
+  --warn: #e5a93c;
+  --neg: #e06c53;
+  --radius: 7px;
 }
-* { box-sizing: border-box; }
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
 body {
   margin: 0;
   background: var(--bg);
-  color: var(--ink);
-  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
-  line-height: 1.5;
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
   -webkit-font-smoothing: antialiased;
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.topbar {
+  height: 56px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border-bar);
+  flex-shrink: 0;
+}
+.topbar-inner {
+  max-width: 1120px;
+  height: 100%;
+  margin: 0 auto;
+  padding: 0 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  flex-shrink: 0;
+}
+.brand-mark { display: inline-flex; width: 24px; height: 24px; }
+.brand-name {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--text);
+}
+.brand-dot { color: var(--brand-dot); }
+.topbar-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border-ctl);
+  flex-shrink: 0;
+}
+.topbar-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.privacy-status {
+  font-size: 12.5px;
+  color: var(--text-3);
+  white-space: nowrap;
 }
 .page {
-  max-width: 1180px;
+  flex: 1 0 auto;
+  width: 100%;
+  max-width: 1120px;
   margin: 0 auto;
-  padding: 28px 20px 56px;
-}
-.header {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: flex-end;
-  gap: 16px;
-  padding-bottom: 20px;
-  border-bottom: 1px solid var(--border);
-  margin-bottom: 22px;
-}
-.brand-kicker {
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--accent);
-  margin-bottom: 4px;
-}
-h1 {
-  margin: 0;
-  font-size: 26px;
-  line-height: 1.2;
-  letter-spacing: -0.02em;
-}
-.header-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--muted);
-}
-.meta-pill {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 4px 10px;
-}
-.meta-pill-privacy {
-  background: var(--unmatched-bg);
-  border-color: var(--unmatched-border);
-  color: var(--unmatched-ink);
-  font-weight: 600;
+  padding: 36px 28px 48px;
 }
 .banner-partial {
-  background: var(--quarantined-bg);
-  border: 1px solid var(--quarantined-border);
-  border-left: 4px solid var(--quarantined-ink);
-  color: var(--quarantined-ink);
-  border-radius: 8px;
-  padding: 14px 16px;
-  margin-bottom: 22px;
-  font-size: 14px;
-}
-.banner-partial strong {
-  display: block;
-  margin-bottom: 2px;
-}
-.summary-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: 16px;
-  margin-bottom: 24px;
-}
-.summary-panel {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 16px 18px;
-}
-.summary-panel-title {
-  margin: 0 0 12px;
-  font-size: 13px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--muted);
-}
-.kpi-row {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-.kpi-card {
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px;
-}
-.kpi-card.is-confirmed {
-  background: var(--confirmed-bg);
-  border-color: var(--confirmed-border);
-}
-.kpi-card.is-ambiguous {
-  background: var(--ambiguous-bg);
-  border-color: var(--ambiguous-border);
-}
-.kpi-card.is-unmatched {
-  background: var(--unmatched-bg);
-  border-color: var(--unmatched-border);
-}
-.kpi-card.is-quarantined {
-  background: var(--quarantined-bg);
-  border-color: var(--quarantined-border);
-}
-.kpi-label {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--muted);
-  margin-bottom: 4px;
-}
-.kpi-value {
-  font-size: 20px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-.kpi-sub {
-  font-size: 11px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  margin-top: 2px;
-}
-.financial-summary {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 16px 18px;
-  margin-bottom: 24px;
-}
-.fin-currency-block + .fin-currency-block {
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
-}
-.fin-currency-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: baseline;
   gap: 8px;
-  margin-bottom: 10px;
-}
-.fin-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 12px;
-}
-.fin-card {
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 12px;
-  font-size: 13px;
-}
-.fin-card.is-confirmed {
-  background: var(--confirmed-bg);
-  border-color: var(--confirmed-border);
-}
-.fin-card.is-ambiguous {
-  background: var(--ambiguous-bg);
-  border-color: var(--ambiguous-border);
-}
-.fin-card.is-unmatched {
-  background: var(--unmatched-bg);
-  border-color: var(--unmatched-border);
-}
-.fin-line {
-  font-size: 13px;
-  margin-top: 2px;
-}
-.fin-sub {
-  font-size: 11px;
-  color: var(--muted);
-  margin-top: 5px;
-}
-.review-bar {
+  padding: 10px 14px;
+  margin-bottom: 24px;
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-left: 4px solid var(--accent);
-  border-radius: 10px;
-  padding: 14px 16px;
-  margin-bottom: 22px;
+  border: 1px solid var(--border-grid);
+  border-left: 2px solid var(--neg);
+  border-radius: var(--radius);
+  font-size: 13px;
+}
+.banner-partial strong { color: var(--neg); font-weight: 600; }
+.banner-partial span { color: var(--text-2); }
+.summary-strip {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  margin-bottom: 28px;
 }
-.review-bar-row {
+.summary-line {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
-  gap: 10px;
+  gap: 10px 24px;
 }
-.review-count {
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--ink);
-}
-.review-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.review-input,
-.reason-input {
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 6px 10px;
-  font-size: 12px;
-  color: var(--ink);
-  background: var(--surface);
-}
-.review-input:focus,
-.reason-input:focus {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-.review-input {
-  min-width: 190px;
-}
-.reason-input {
-  min-width: 180px;
-  flex: 1 1 180px;
-}
-.btn-primary,
-.btn-secondary,
-.btn-select-hyp,
-.btn-ack {
-  appearance: none;
-  border-radius: 7px;
-  padding: 7px 12px;
-  font-size: 12px;
-  font-weight: 700;
-  cursor: pointer;
-  border: 1px solid var(--border);
-}
-.btn-primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #ffffff;
-}
-.btn-primary:disabled,
-.btn-secondary:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-.btn-secondary {
-  background: var(--surface-subtle);
-  color: var(--ink);
-}
-.btn-select-hyp,
-.btn-ack {
-  background: var(--surface);
-  color: var(--ink);
-}
-.btn-select-hyp:hover,
-.btn-ack:hover {
-  border-color: var(--accent);
-}
-.btn-select-hyp.is-selected,
-.btn-ack.is-selected {
-  background: var(--confirmed-ink);
-  border-color: var(--confirmed-ink);
-  color: #ffffff;
-}
-.hyp-item.is-selected {
-  background: var(--confirmed-bg);
-  border-color: var(--confirmed-ink);
-}
-.hyp-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 10px;
-}
-.ack-cell {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 150px;
-}
-.review-warning {
-  background: var(--ambiguous-bg);
-  border: 1px solid var(--ambiguous-border);
-  color: var(--ambiguous-ink);
-  border-radius: 7px;
-  padding: 8px 10px;
-  font-size: 12px;
+.summary-total {
+  font-size: 22px;
   font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
 }
+.summary-total.is-neg { color: var(--neg); }
+.summary-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.summary-sep { color: var(--text-3); }
+.summary-warn { color: var(--warn); }
+.summary-neg { color: var(--neg); }
 .toolbar {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 12px 14px;
-  margin-bottom: 22px;
-}
-.tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.tab-btn {
-  appearance: none;
-  border: 1px solid var(--border);
-  background: var(--surface-subtle);
-  color: var(--ink);
-  border-radius: 7px;
-  padding: 7px 12px;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.tab-btn:hover {
-  border-color: var(--accent);
-}
-.tab-btn.is-active {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: #ffffff;
-}
-.search-box {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1 1 260px;
-  max-width: 420px;
+  gap: 14px;
+  margin-bottom: 18px;
 }
 .search-input {
-  width: 100%;
+  width: 240px;
+  max-width: 100%;
+  height: 34px;
+  padding: 0 2px;
+  border: none;
+  border-bottom: 1px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 14px;
+}
+.search-input::placeholder { color: var(--text-2); }
+.search-input:hover { border-bottom-color: var(--border-grid); }
+.search-input:focus { outline: none; border-bottom-color: var(--seg-active-border); }
+.review-input::placeholder,
+.reason-input::placeholder { color: var(--text-3); }
+.review-input:focus-visible,
+.reason-input:focus-visible,
+button:focus-visible,
+summary:focus-visible {
+  outline: 1px solid var(--seg-active-border);
+  outline-offset: 2px;
+}
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.tab-btn,
+.btn-seg {
+  appearance: none;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius);
   border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 8px 11px;
+  background: var(--surface-ctl);
+  color: var(--text);
+  font-family: inherit;
   font-size: 13px;
-  color: var(--ink);
-  background: var(--surface);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
 }
-.search-input:focus {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+.tab-btn:hover,
+.btn-seg:hover:not(:disabled) { background: var(--hover); }
+.tab-btn.is-active,
+.btn-seg.is-selected {
+  background: var(--seg-active-bg);
+  border-color: var(--seg-active-border);
+  color: var(--seg-active-text);
 }
-.report-section {
-  margin-bottom: 26px;
-}
-.section-title {
-  margin: 0 0 12px;
-  font-size: 16px;
-  font-weight: 700;
-}
-.card-list {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.item-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-left-width: 4px;
-  border-radius: 10px;
-  padding: 14px 16px;
-}
-.item-card.status-confirmed { border-left-color: var(--confirmed-ink); }
-.item-card.status-ambiguous { border-left-color: var(--ambiguous-ink); }
-.item-head {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
+.btn-seg:disabled { opacity: 0.4; cursor: not-allowed; }
+.btn-row { height: 28px; padding: 0 10px; font-size: 12.5px; }
+.btn-ghost {
+  appearance: none;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
+  justify-content: center;
+  white-space: nowrap;
 }
-.badges {
+.btn-ghost:hover:not(:disabled) { color: var(--text); background: var(--hover); }
+.btn-ghost:disabled { opacity: 0.35; cursor: not-allowed; }
+.btn-primary {
+  appearance: none;
+  height: 38px;
+  padding: 0 18px;
+  border-radius: var(--radius);
+  border: 1px solid var(--primary-bg);
+  background: var(--primary-bg);
+  color: var(--primary-text);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+.btn-primary:disabled { opacity: 0.35; cursor: not-allowed; }
+.report-section { margin-bottom: 28px; }
+.section-head {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-2);
 }
+.table-wrap {
+  border: 1px solid var(--border-grid);
+  border-radius: 2px;
+  overflow-x: auto;
+  background: var(--bg);
+}
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.data-table th,
+.data-table td {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border-grid);
+  border-right: 1px solid var(--border-grid);
+  text-align: left;
+  vertical-align: top;
+}
+.data-table th:last-child,
+.data-table td:last-child { border-right: none; }
+.data-table tbody tr:last-child td { border-bottom: none; }
+.data-table th {
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.data-table tbody tr:hover { background: var(--hover); }
+.col-num,
+.data-table th.col-num,
+.data-table td.col-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.col-date {
+  white-space: nowrap;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.col-action {
+  text-align: right;
+  white-space: nowrap;
+  width: 1%;
+}
+.id-trunc {
+  display: inline-block;
+  max-width: 140px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+.status-ok { color: var(--text-2); }
+.status-warn { color: var(--warn); }
+.status-neg { color: var(--neg); }
 .badge {
   display: inline-block;
-  font-size: 11px;
-  font-weight: 700;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid transparent;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-2);
 }
-.badge-confirmed {
-  color: var(--confirmed-ink);
-  background: var(--confirmed-bg);
-  border-color: var(--confirmed-border);
+.badge-confirmed { color: var(--text-2); }
+.cell-sub { margin-top: 3px; font-size: 12px; color: var(--text-3); }
+.cell-eq { font-size: 12.5px; color: var(--text-2); }
+.val-neg { color: var(--neg); }
+.row-case { background: var(--surface); }
+.row-hyp td { background: var(--bg); }
+.row-hyp.is-selected td { background: #18202c; }
+.row-hyp td:first-child { padding-left: 28px; }
+.row-action-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
 }
-.badge-ambiguous {
-  color: var(--ambiguous-ink);
-  background: var(--ambiguous-bg);
-  border-color: var(--ambiguous-border);
-}
-.badge-unmatched {
-  color: var(--unmatched-ink);
-  background: var(--unmatched-bg);
-  border-color: var(--unmatched-border);
-}
-.badge-quarantined {
-  color: var(--quarantined-ink);
-  background: var(--quarantined-bg);
-  border-color: var(--quarantined-border);
-}
-.badge-neutral {
-  color: var(--muted);
-  background: var(--surface-subtle);
-  border-color: var(--border);
-}
-.equation {
-  background: var(--surface-subtle);
+.reason-input,
+.review-input {
+  height: 30px;
+  padding: 0 9px;
   border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 8px 10px;
-  font-size: 13px;
-  margin-bottom: 10px;
-  overflow-x: auto;
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
 }
-.item-reason {
-  margin: 0 0 10px;
-  font-size: 13px;
-  color: var(--ink);
-}
-.sides-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 10px;
-  font-size: 13px;
-}
-.hyp-sides {
-  margin-top: 6px;
-}
+.reason-input { width: 150px; }
+.review-input { width: 156px; }
 .record-list {
   list-style: none;
-  margin: 4px 0 0;
+  margin: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
-.record-item {
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 6px 9px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
+.record-item { display: flex; flex-direction: column; gap: 2px; }
+.record-item + .record-item { padding-top: 6px; border-top: 1px solid var(--border-grid); }
 .record-item-top {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
-  align-items: baseline;
-  gap: 6px;
+  gap: 10px;
 }
-.record-date {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--muted);
+.record-date { font-size: 13px; color: var(--text-2); }
+.record-vdate { font-size: 11.5px; color: var(--text-3); }
+.record-amount { font-size: 13.5px; font-weight: 600; color: var(--text); }
+.record-desc { font-size: 13.5px; color: var(--text); word-break: break-word; }
+.record-cp { font-size: 12px; color: var(--text-2); word-break: break-word; }
+.record-id-sub { font-size: 11.5px; color: var(--text-3); }
+.empty-state {
+  border: 1px solid var(--border-grid);
+  border-radius: 2px;
+  padding: 40px 16px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: 14px;
 }
-.record-vdate {
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--muted);
-}
-.record-amount {
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--ink);
-}
-.record-desc {
-  font-size: 12px;
-  color: var(--ink);
-  word-break: break-word;
-}
-.record-cp {
-  font-size: 11px;
-  color: var(--muted);
-  word-break: break-word;
-}
-.record-id-sub {
-  font-size: 11px;
-  color: var(--muted);
-  word-break: break-all;
-}
-.field-label {
-  display: block;
-  font-size: 11px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--muted);
-  margin-bottom: 2px;
-}
-.chips {
+/* Footer (64px, clean Fluxo. bar with upward Audit popover) */
+.report-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 30;
+  min-height: 64px;
+  background: var(--bg);
+  border-top: 1px solid var(--border-bar);
+  flex-shrink: 0;
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 10px;
+  align-items: center;
 }
-.chip {
-  font-size: 11px;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  color: var(--muted);
-  border-radius: 6px;
-  padding: 2px 7px;
-}
-.hyp-details {
-  margin-top: 12px;
-  border-top: 1px solid var(--border);
-  padding-top: 10px;
-}
-.hyp-details summary {
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ambiguous-ink);
-}
-.hyp-list {
+.footer-inner {
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 12px 28px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-top: 10px;
 }
-.hyp-item {
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 12px;
-  font-size: 13px;
-}
-.hyp-head {
+.footer-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  margin-bottom: 6px;
+  justify-content: space-between;
+  gap: 12px;
 }
-.table-wrap {
+.footer-left,
+.footer-right,
+.review-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.footer-count { font-size: 14px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.audit-pop { position: relative; }
+.audit-pop > summary { list-style: none; }
+.audit-pop > summary::-webkit-details-marker { display: none; }
+.audit-panel {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  width: 560px;
+  max-width: calc(100vw - 36px);
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  overflow-x: auto;
-}
-.data-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-.data-table th,
-.data-table td {
-  text-align: left;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
-  vertical-align: top;
-}
-.data-table th {
-  background: var(--surface-subtle);
-  font-size: 11px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--muted);
-}
-.data-table tr:last-child td {
-  border-bottom: none;
-}
-.audit-details {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 14px 16px;
-  margin-top: 28px;
-}
-.audit-details summary {
-  cursor: pointer;
-  font-size: 14px;
-  font-weight: 700;
+  border: 1px solid var(--border-ctl);
+  border-radius: 8px;
+  padding: 14px;
+  z-index: 50;
 }
 .audit-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
-  margin-top: 12px;
 }
 .audit-item {
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: 7px;
+  background: var(--bg);
+  border: 1px solid var(--border-grid);
+  border-radius: 6px;
   padding: 8px 10px;
   word-break: break-all;
   font-size: 12px;
 }
-.empty-state {
+.field-label {
+  display: block;
+  font-size: 11px;
+  color: var(--text-3);
+  margin-bottom: 2px;
+}
+.review-warning {
+  padding: 8px 12px;
   background: var(--surface);
-  border: 1px dashed var(--border);
-  border-radius: 10px;
-  padding: 24px;
-  text-align: center;
-  color: var(--muted);
-  font-size: 14px;
+  border: 1px solid var(--border-grid);
+  border-left: 2px solid var(--warn);
+  border-radius: var(--radius);
+  color: var(--warn);
+  font-size: 12.5px;
 }
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-variant-numeric: tabular-nums;
 }
-.strong { font-weight: 700; }
-.nowrap { white-space: nowrap; }
-.muted { color: var(--muted); font-size: 12px; }
+.tabular { font-variant-numeric: tabular-nums; }
+.strong { font-weight: 600; }
+.muted { color: var(--text-2); }
 @media (max-width: 720px) {
-  .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .topbar-inner, .page, .footer-inner { padding-left: 18px; padding-right: 18px; }
+  .search-input { width: 100%; }
+  .reason-input, .review-input { width: 128px; }
+  .audit-grid { grid-template-columns: 1fr; }
 }
 """.strip()
 
@@ -1843,22 +1694,48 @@ _JS = """
   var tabButtons = document.querySelectorAll("[data-tab]");
   var searchInput = document.getElementById("lastro-search");
   var reviewCountNode = document.getElementById("lastro-review-count");
+  var reviewControlsWrap = document.getElementById("lastro-review-controls");
   var reviewerInput = document.getElementById("lastro-reviewer");
   var reviewWarningNode = document.getElementById("lastro-review-warning");
   var clearBtn = document.getElementById("lastro-review-clear");
   var downloadBtn = document.getElementById("lastro-download-decisions");
+  var auditPop = document.getElementById("lastro-audit-pop");
   if (!dataNode || !root) {
     return;
   }
   var report = JSON.parse(dataNode.textContent || "{}");
   var recordsMap = report.records || {};
   var privacyMode = Boolean(report.privacy_mode);
+  var totalReportItems =
+    (report.confirmed || []).length +
+    (report.ambiguous || []).length +
+    (report.unmatched || []).length +
+    (report.quarantined || []).length;
   var state = { tab: "all", query: "" };
   var selectedConfirms = {};
   var selectedAcks = {};
   var hypReasons = {};
   var ackReasons = {};
-  var openDetails = {};
+
+  var AMBIGUITY_KIND_PT = {
+    TIE_WITHIN_EPSILON: "Empate de custo",
+    COMPETING_HYPOTHESES: "Combinações concorrentes",
+    SEARCH_BUDGET_EXCEEDED: "Limite de busca",
+    STRONG_KEY_CONFLICT: "Conflito de chave"
+  };
+
+  var UNMATCHED_REASON_PT = {
+    NO_CANDIDATE_IN_WINDOW: "Sem par na janela",
+    OUTSIDE_DATE_WINDOW: "Fora da janela",
+    AMOUNT_OUTSIDE_TOLERANCE: "Fora da tolerância",
+    CURRENCY_MISMATCH: "Moeda distinta",
+    NO_COUNTERPART_IN_CURRENCY: "Moeda distinta",
+    FEE_OUTSIDE_RANGE: "Taxa fora da faixa",
+    BLOCKED_BY_CONFIRMED_PEER: "Par já confirmado",
+    COMPONENT_BUDGET_EXCEEDED: "Lote acima do limite",
+    MANUAL_ACKNOWLEDGED: "Reconhecido",
+    UNSPECIFIED: "Sem vínculo"
+  };
 
   function el(tag, className, text) {
     var node = document.createElement(tag);
@@ -1869,6 +1746,12 @@ _JS = """
       node.textContent = String(text);
     }
     return node;
+  }
+
+  function truncIdNode(idText) {
+    var span = el("span", "id-trunc mono", idText);
+    span.title = String(idText || "");
+    return span;
   }
 
   function norm(value) {
@@ -1940,7 +1823,6 @@ _JS = """
       fee_rule_name: exp.fee_rule_name || null,
       has_redacted_ids: Boolean(hyp.has_redacted_ids)
     };
-    openDetails[caseId] = true;
     updateReviewBar();
     render();
   }
@@ -2039,13 +1921,22 @@ _JS = """
     });
 
     if (reviewCountNode) {
-      reviewCountNode.textContent =
-        totalCount +
-        " decisões selecionadas: " +
-        confirmCount +
-        " confirmações, " +
-        ackCount +
-        " reconhecimentos";
+      if (totalCount === 0) {
+        reviewCountNode.textContent =
+          totalReportItems === 1 ? "1 item" : String(totalReportItems) + " itens";
+      } else {
+        reviewCountNode.textContent =
+          totalCount +
+          (totalCount === 1 ? " revisão" : " revisões") +
+          " (" +
+          confirmCount +
+          " conf. · " +
+          ackCount +
+          " rec.)";
+      }
+    }
+    if (reviewControlsWrap) {
+      reviewControlsWrap.hidden = totalCount === 0;
     }
     if (clearBtn) {
       clearBtn.disabled = totalCount === 0;
@@ -2053,11 +1944,9 @@ _JS = """
     if (reviewWarningNode) {
       if (redactedCount > 0) {
         reviewWarningNode.textContent =
-          "Atenção: " +
           redactedCount +
-          " seleção(ões) contém(êm) IDs mascarados pelo modo de privacidade. " +
-          "Para gerar decisions.json válido com esses registros, exporte localmente com " +
-          "--no-redact-html.";
+          " seleção(ões) com ID mascarado. Exporte com --no-redact-html " +
+          "para baixar decisions.json.";
         reviewWarningNode.hidden = false;
       } else {
         reviewWarningNode.textContent = "";
@@ -2065,6 +1954,7 @@ _JS = """
       }
     }
     if (downloadBtn) {
+      downloadBtn.hidden = totalCount === 0;
       downloadBtn.disabled = totalCount === 0 || redactedCount > 0;
     }
   }
@@ -2110,13 +2000,20 @@ _JS = """
   function renderSideRecords(side, ids) {
     var listIds = ids || [];
     if (!listIds.length) {
-      return el("span", "mono", "—");
+      return el("span", "muted", "—");
     }
     var hasAny = listIds.some(function (rid) {
       return Boolean(getRecord(side, rid));
     });
     if (!hasAny) {
-      return el("span", "mono", listIds.join(", "));
+      var wrap = el("span", "");
+      listIds.forEach(function (rid, idx) {
+        if (idx > 0) {
+          wrap.appendChild(document.createTextNode(", "));
+        }
+        wrap.appendChild(truncIdNode(rid));
+      });
+      return wrap;
     }
     var ul = el("ul", "record-list");
     ul.setAttribute(
@@ -2127,25 +2024,30 @@ _JS = """
       var li = el("li", "record-item");
       var rec = getRecord(side, rid);
       if (!rec) {
-        li.appendChild(el("span", "mono", rid));
+        li.appendChild(truncIdNode(rid));
         ul.appendChild(li);
         return;
       }
       var top = el("div", "record-item-top");
-      var dateSpan = el("span", "record-date mono", rec.booking_date || "");
+      var dateSpan = el("span", "record-date tabular", rec.booking_date || "");
       if (rec.value_date && rec.value_date !== rec.booking_date) {
-        dateSpan.appendChild(el("span", "record-vdate mono", " (val. " + rec.value_date + ")"));
+        dateSpan.appendChild(el("span", "record-vdate", " (val. " + rec.value_date + ")"));
       }
       top.appendChild(dateSpan);
-      top.appendChild(el("span", "record-amount mono", rec.amount_formatted || ""));
+      var amtStr = rec.amount_formatted || "";
+      top.appendChild(
+        el("span", "record-amount tabular" + (amtStr.indexOf("-") !== -1 ? " val-neg" : ""), amtStr)
+      );
       li.appendChild(top);
       if (!privacyMode && rec.description) {
         li.appendChild(el("div", "record-desc", rec.description));
       }
       if (!privacyMode && rec.counterparty) {
-        li.appendChild(el("div", "record-cp", "Contraparte: " + rec.counterparty));
+        li.appendChild(el("div", "record-cp", rec.counterparty));
       }
-      li.appendChild(el("div", "record-id-sub mono", rid));
+      var subId = el("div", "record-id-sub");
+      subId.appendChild(truncIdNode(rid));
+      li.appendChild(subId);
       ul.appendChild(li);
     });
     return ul;
@@ -2157,6 +2059,13 @@ _JS = """
     }
     var haystack = parts.join(" ").toLowerCase();
     return haystack.indexOf(query) !== -1;
+  }
+
+  function makeSectionHead(title, count) {
+    var head = el("div", "section-head");
+    head.appendChild(el("span", "", title));
+    head.appendChild(el("span", "muted tabular", String(count)));
+    return head;
   }
 
   function renderConfirmed(items, query) {
@@ -2180,51 +2089,70 @@ _JS = """
       return null;
     }
     var section = el("section", "report-section");
-    section.appendChild(el("h2", "section-title", "Confirmados (" + filtered.length + ")"));
-    var list = el("div", "card-list");
-    filtered.forEach(function (item) {
-      var card = el("article", "item-card status-confirmed");
-      var head = el("div", "item-head");
-      head.appendChild(el("span", "mono strong", item.decision_id));
-      var badges = el("div", "badges");
-      badges.appendChild(el("span", "badge badge-confirmed", item.cardinality_label));
-      badges.appendChild(el("span", "badge badge-neutral", item.rule_name));
-      badges.appendChild(el("span", "badge badge-neutral", "custo " + item.cost_units));
-      var exp = item.explanation || {};
-      if (exp.fee_rule_name) {
-        badges.appendChild(el("span", "badge badge-neutral", "taxa: " + exp.fee_rule_name));
-      }
-      head.appendChild(badges);
-      card.appendChild(head);
-
-      card.appendChild(el("div", "equation mono", exp.equation || ""));
-
-      var sides = el("div", "sides-grid");
-      var leftBox = el("div", "");
-      leftBox.appendChild(el("span", "field-label", "Esquerda"));
-      leftBox.appendChild(renderSideRecords("LEFT", item.left_ids));
-      var rightBox = el("div", "");
-      rightBox.appendChild(el("span", "field-label", "Direita"));
-      rightBox.appendChild(renderSideRecords("RIGHT", item.right_ids));
-      sides.appendChild(leftBox);
-      sides.appendChild(rightBox);
-      card.appendChild(sides);
-
-      if (item.evidence && item.evidence.length) {
-        var chips = el("div", "chips");
-        item.evidence.forEach(function (ev) {
-          chips.appendChild(el("span", "chip", ev));
-        });
-        card.appendChild(chips);
-      }
-      list.appendChild(card);
+    section.appendChild(makeSectionHead("Confirmados", filtered.length));
+    var wrap = el("div", "table-wrap");
+    var table = el("table", "data-table");
+    var thead = el("thead", "");
+    var hRow = el("tr", "");
+    [
+      { label: "Status", cls: "" },
+      { label: "Planilha / ERP", cls: "" },
+      { label: "Extrato", cls: "" },
+      { label: "Equação", cls: "" },
+      { label: "Taxa", cls: "col-num" },
+      { label: "Valor", cls: "col-num" }
+    ].forEach(function (c) {
+      hRow.appendChild(el("th", c.cls, c.label));
     });
-    section.appendChild(list);
+    thead.appendChild(hRow);
+    table.appendChild(thead);
+
+    var tbody = el("tbody", "");
+    filtered.forEach(function (item) {
+      var exp = item.explanation || {};
+      var tr = el("tr", "");
+
+      var tipoTd = el("td", "");
+      tipoTd.appendChild(el("div", "status-ok", "Confirmado · " + item.cardinality_label));
+      var subDiv = el("div", "cell-sub");
+      subDiv.appendChild(truncIdNode(item.decision_id));
+      subDiv.appendChild(document.createTextNode(" · " + item.rule_name));
+      tipoTd.appendChild(subDiv);
+      tr.appendChild(tipoTd);
+
+      var lTd = el("td", "");
+      lTd.appendChild(renderSideRecords("LEFT", item.left_ids));
+      tr.appendChild(lTd);
+
+      var rTd = el("td", "");
+      rTd.appendChild(renderSideRecords("RIGHT", item.right_ids));
+      tr.appendChild(rTd);
+
+      var eqTd = el("td", "");
+      if (item.evidence && item.evidence.length) {
+        eqTd.title = item.evidence.join(" · ");
+      }
+      eqTd.appendChild(el("div", "mono cell-eq", exp.equation || ""));
+      tr.appendChild(eqTd);
+
+      var feeStr = exp.fee_minor && exp.fee_minor !== 0 ? exp.fee_formatted || "—" : "—";
+      tr.appendChild(el("td", "col-num muted", feeStr));
+
+      var valStr = exp.right_total_formatted || "—";
+      tr.appendChild(
+        el("td", "col-num strong" + (valStr.indexOf("-") !== -1 ? " val-neg" : ""), valStr)
+      );
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    section.appendChild(wrap);
     return section;
   }
 
   function renderAmbiguous(items, query) {
     var filtered = items.filter(function (item) {
+      var kindPt = AMBIGUITY_KIND_PT[item.kind] || "";
       var hypParts = [];
       (item.hypotheses || []).forEach(function (h) {
         var exp = h.explanation || {};
@@ -2233,7 +2161,7 @@ _JS = """
           .concat(recordSearchParts("LEFT", h.left_ids))
           .concat(recordSearchParts("RIGHT", h.right_ids));
       });
-      var parts = [item.case_id, item.kind, item.reason]
+      var parts = [item.case_id, item.kind, kindPt, item.reason]
         .concat(recordSearchParts("LEFT", item.left_ids))
         .concat(recordSearchParts("RIGHT", item.right_ids))
         .concat(hypParts);
@@ -2243,110 +2171,132 @@ _JS = """
       return null;
     }
     var section = el("section", "report-section");
-    section.appendChild(el("h2", "section-title", "Em revisão (" + filtered.length + ")"));
-    var list = el("div", "card-list");
+    section.appendChild(makeSectionHead("Revisão", filtered.length));
+    var wrap = el("div", "table-wrap");
+    var table = el("table", "data-table");
+    var thead = el("thead", "");
+    var hRow = el("tr", "");
+    [
+      { label: "Caso / Opção", cls: "" },
+      { label: "Planilha / ERP", cls: "" },
+      { label: "Extrato", cls: "" },
+      { label: "Detalhe", cls: "" },
+      { label: "", cls: "col-action" }
+    ].forEach(function (c) {
+      hRow.appendChild(el("th", c.cls, c.label));
+    });
+    thead.appendChild(hRow);
+    table.appendChild(thead);
+
+    var tbody = el("tbody", "");
     filtered.forEach(function (item) {
-      var card = el("article", "item-card status-ambiguous");
-      var head = el("div", "item-head");
-      head.appendChild(el("span", "mono strong", item.case_id));
-      var badges = el("div", "badges");
-      badges.appendChild(el("span", "badge badge-ambiguous", item.kind));
-      head.appendChild(badges);
-      card.appendChild(head);
-
-      card.appendChild(el("p", "item-reason", item.reason));
-
-      var sides = el("div", "sides-grid");
-      var leftBox = el("div", "");
-      leftBox.appendChild(el("span", "field-label", "Esquerda"));
-      leftBox.appendChild(renderSideRecords("LEFT", item.left_ids));
-      var rightBox = el("div", "");
-      rightBox.appendChild(el("span", "field-label", "Direita"));
-      rightBox.appendChild(renderSideRecords("RIGHT", item.right_ids));
-      sides.appendChild(leftBox);
-      sides.appendChild(rightBox);
-      card.appendChild(sides);
-
       var hyps = item.hypotheses || [];
-      if (hyps.length) {
-        var details = el("details", "hyp-details");
-        if (openDetails[item.case_id]) {
-          details.open = true;
+      var kindPt = AMBIGUITY_KIND_PT[item.kind] || "Revisão";
+      var kindTitle = item.reason ? item.kind + ": " + item.reason : item.kind;
+      var caseTr = el("tr", "row-case");
+
+      var cTd = el("td", "");
+      var stDiv = el("div", "status-warn", "Revisão · " + kindPt);
+      stDiv.title = kindTitle || "";
+      cTd.appendChild(stDiv);
+      var subDiv = el("div", "cell-sub");
+      subDiv.appendChild(truncIdNode(item.case_id));
+      cTd.appendChild(subDiv);
+      caseTr.appendChild(cTd);
+
+      var lTd = el("td", "");
+      lTd.appendChild(renderSideRecords("LEFT", item.left_ids));
+      caseTr.appendChild(lTd);
+
+      var rTd = el("td", "");
+      rTd.appendChild(renderSideRecords("RIGHT", item.right_ids));
+      caseTr.appendChild(rTd);
+
+      var detTd = el("td", "muted", kindPt);
+      detTd.title = kindTitle || "";
+      caseTr.appendChild(detTd);
+
+      caseTr.appendChild(
+        el("td", "col-action muted", hyps.length ? hyps.length + " opções" : "—")
+      );
+      tbody.appendChild(caseTr);
+
+      hyps.forEach(function (hyp, idx) {
+        var key = hypKey(item.case_id, idx);
+        var isSelected = Boolean(selectedConfirms[key]);
+        var hTr = el("tr", isSelected ? "row-hyp is-selected" : "row-hyp");
+
+        var hTd = el("td", "");
+        var hLabel = el("div", "muted", "Opção " + (idx + 1) + " · " + hyp.cardinality_label);
+        if (hyp.has_redacted_ids) {
+          hLabel.appendChild(el("span", "status-warn", " · ID mascarado"));
         }
-        details.addEventListener("toggle", function () {
-          openDetails[item.case_id] = details.open;
+        hTd.appendChild(hLabel);
+        hTd.appendChild(
+          el("div", "cell-sub mono", hyp.rule_name + " · custo " + hyp.cost_units)
+        );
+        hTr.appendChild(hTd);
+
+        var hlTd = el("td", "");
+        hlTd.appendChild(renderSideRecords("LEFT", hyp.left_ids));
+        hTr.appendChild(hlTd);
+
+        var hrTd = el("td", "");
+        hrTd.appendChild(renderSideRecords("RIGHT", hyp.right_ids));
+        hTr.appendChild(hrTd);
+
+        var exp = hyp.explanation || {};
+        hTr.appendChild(el("td", "mono cell-eq", exp.equation || ""));
+
+        var actTd = el("td", "col-action");
+        var stack = el("div", "row-action-stack");
+        var pickCls = isSelected
+          ? "btn-seg btn-row btn-select-hyp is-selected"
+          : "btn-seg btn-row btn-select-hyp";
+        var chooseBtn = el(
+          "button",
+          pickCls,
+          isSelected ? "Selecionada" : "Escolher"
+        );
+        chooseBtn.type = "button";
+        chooseBtn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+        chooseBtn.addEventListener("click", function () {
+          toggleHypothesisSelection(item.case_id, idx, hyp);
         });
-        details.appendChild(el("summary", "", "Hipóteses concorrentes (" + hyps.length + ")"));
-        var hList = el("div", "hyp-list");
-        hyps.forEach(function (hyp, idx) {
-          var key = hypKey(item.case_id, idx);
-          var isSelected = Boolean(selectedConfirms[key]);
-          var hCard = el("div", isSelected ? "hyp-item is-selected" : "hyp-item");
-          var hHead = el("div", "hyp-head");
-          hHead.appendChild(el("span", "strong", "Hipótese " + (idx + 1)));
-          hHead.appendChild(el("span", "badge badge-neutral", hyp.cardinality_label));
-          hHead.appendChild(el("span", "badge badge-neutral", hyp.rule_name));
-          hHead.appendChild(el("span", "badge badge-neutral", "custo " + hyp.cost_units));
-          if (hyp.has_redacted_ids) {
-            hHead.appendChild(el("span", "badge badge-ambiguous", "ID mascarado"));
-          }
-          hCard.appendChild(hHead);
-          var exp = hyp.explanation || {};
-          hCard.appendChild(el("div", "equation mono", exp.equation || ""));
-          var hSides = el("div", "sides-grid hyp-sides");
-          var hLeft = el("div", "");
-          hLeft.appendChild(el("span", "field-label", "Esquerda"));
-          hLeft.appendChild(renderSideRecords("LEFT", hyp.left_ids));
-          var hRight = el("div", "");
-          hRight.appendChild(el("span", "field-label", "Direita"));
-          hRight.appendChild(renderSideRecords("RIGHT", hyp.right_ids));
-          hSides.appendChild(hLeft);
-          hSides.appendChild(hRight);
-          hCard.appendChild(hSides);
+        stack.appendChild(chooseBtn);
 
-          var actions = el("div", "hyp-actions");
-          var chooseBtn = el(
-            "button",
-            isSelected ? "btn-select-hyp is-selected" : "btn-select-hyp",
-            isSelected ? "Selecionada ✓" : "Escolher esta hipótese"
-          );
-          chooseBtn.type = "button";
-          chooseBtn.setAttribute("aria-pressed", isSelected ? "true" : "false");
-          chooseBtn.addEventListener("click", function () {
-            toggleHypothesisSelection(item.case_id, idx, hyp);
-          });
-          actions.appendChild(chooseBtn);
-
+        if (isSelected) {
           var reasonInput = el("input", "reason-input");
           reasonInput.type = "text";
-          reasonInput.placeholder = "Motivo (opcional)";
-          reasonInput.setAttribute("aria-label", "Motivo (opcional)");
+          reasonInput.placeholder = "Motivo";
+          reasonInput.setAttribute("aria-label", "Motivo");
           reasonInput.value = hypReasons[key] || "";
           reasonInput.addEventListener("input", function () {
             hypReasons[key] = reasonInput.value || "";
           });
-          actions.appendChild(reasonInput);
-          hCard.appendChild(actions);
+          stack.appendChild(reasonInput);
+        }
+        actTd.appendChild(stack);
+        hTr.appendChild(actTd);
 
-          hList.appendChild(hCard);
-        });
-        details.appendChild(hList);
-        card.appendChild(details);
-      } else {
-        card.appendChild(el("p", "muted", "Nenhuma hipótese enumerada para este caso."));
-      }
-      list.appendChild(card);
+        tbody.appendChild(hTr);
+      });
     });
-    section.appendChild(list);
+
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    section.appendChild(wrap);
     return section;
   }
 
   function renderUnmatched(items, query) {
     var filtered = items.filter(function (item) {
+      var reasonPt = UNMATCHED_REASON_PT[item.reason_code] || "";
       var parts = [
         item.record_id,
         item.side,
         item.reason_code,
+        reasonPt,
         item.nearest_candidate_id,
         item.detail
       ].concat(recordSearchParts(item.side, [item.record_id]));
@@ -2365,37 +2315,28 @@ _JS = """
     });
     var showDescCol = hasEnrichment && !privacyMode;
     var section = el("section", "report-section");
-    section.appendChild(el("h2", "section-title", "Sem vínculo (" + filtered.length + ")"));
+    section.appendChild(makeSectionHead("Sem vínculo", filtered.length));
     var wrap = el("div", "table-wrap");
     var table = el("table", "data-table");
     var thead = el("thead", "");
     var hRow = el("tr", "");
-    var headers = showDescCol
-      ? [
-          "Registro",
-          "Lado",
-          "Data",
-          "Valor",
-          "Descrição",
-          "Motivo",
-          "Candidato mais próximo",
-          "Detalhe",
-          "Revisão"
-        ]
-      : hasEnrichment
-        ? [
-            "Registro",
-            "Lado",
-            "Data",
-            "Valor",
-            "Motivo",
-            "Candidato mais próximo",
-            "Detalhe",
-            "Revisão"
-          ]
-        : ["Registro", "Lado", "Motivo", "Candidato mais próximo", "Detalhe", "Revisão"];
-    headers.forEach(function (label) {
-      hRow.appendChild(el("th", "", label));
+    var cols = [];
+    if (hasEnrichment) {
+      cols.push({ label: "Data", cls: "" });
+    }
+    cols.push({ label: "Origem", cls: "" });
+    cols.push({ label: "Registro", cls: "" });
+    if (showDescCol) {
+      cols.push({ label: "Descrição", cls: "" });
+    }
+    cols.push({ label: "Motivo", cls: "" });
+    cols.push({ label: "Mais próximo", cls: "" });
+    if (hasEnrichment) {
+      cols.push({ label: "Valor", cls: "col-num" });
+    }
+    cols.push({ label: "", cls: "col-action" });
+    cols.forEach(function (c) {
+      hRow.appendChild(el("th", c.cls, c.label));
     });
     thead.appendChild(hRow);
     table.appendChild(thead);
@@ -2403,53 +2344,69 @@ _JS = """
     var tbody = el("tbody", "");
     filtered.forEach(function (item) {
       var tr = el("tr", "");
-      tr.appendChild(el("td", "mono", item.record_id));
-      var sideTd = el("td", "");
-      sideTd.appendChild(el("span", "badge badge-unmatched", item.side));
-      tr.appendChild(sideTd);
+      var rec = hasEnrichment ? getRecord(item.side, item.record_id) : null;
       if (hasEnrichment) {
-        var rec = getRecord(item.side, item.record_id);
-        tr.appendChild(el("td", "mono nowrap", rec && rec.booking_date ? rec.booking_date : "—"));
-        var recAmt = rec && rec.amount_formatted ? rec.amount_formatted : "—";
-        tr.appendChild(el("td", "mono strong nowrap", recAmt));
-        if (showDescCol) {
-          var descTd = el("td", "");
-          descTd.appendChild(el("div", "", rec && rec.description ? rec.description : "—"));
-          if (rec && rec.counterparty) {
-            descTd.appendChild(el("div", "record-cp", "Contraparte: " + rec.counterparty));
-          }
-          tr.appendChild(descTd);
-        }
+        tr.appendChild(el("td", "col-date", rec && rec.booking_date ? rec.booking_date : "—"));
       }
-      tr.appendChild(el("td", "mono", item.reason_code));
-      var nearTd = el("td", "mono");
-      nearTd.appendChild(el("div", "", item.nearest_candidate_id || "—"));
+      var sideTd = el("td", "", item.side === "LEFT" ? "Planilha" : "Extrato");
+      sideTd.title = item.side;
+      tr.appendChild(sideTd);
+
+      var idTd = el("td", "");
+      idTd.appendChild(truncIdNode(item.record_id));
+      tr.appendChild(idTd);
+
+      if (showDescCol) {
+        var descTd = el("td", "");
+        descTd.appendChild(el("div", "", rec && rec.description ? rec.description : "—"));
+        if (rec && rec.counterparty) {
+          descTd.appendChild(el("div", "cell-sub", rec.counterparty));
+        }
+        tr.appendChild(descTd);
+      }
+
+      var isAckApplied = item.reason_code === "MANUAL_ACKNOWLEDGED";
+      var reasonPt = UNMATCHED_REASON_PT[item.reason_code] || "Sem vínculo";
+      var reasonTd = el("td", isAckApplied ? "status-ok" : "status-neg", reasonPt);
+      reasonTd.title = item.detail ? item.reason_code + ": " + item.detail : item.reason_code;
+      tr.appendChild(reasonTd);
+
+      var nearTd = el("td", "muted");
       if (item.nearest_candidate_id) {
+        nearTd.appendChild(truncIdNode(item.nearest_candidate_id));
         var nearRec = getRecord(oppositeSide(item.side), item.nearest_candidate_id);
         if (nearRec) {
           nearTd.appendChild(
             el(
               "div",
-              "record-cp",
+              "cell-sub tabular",
               (nearRec.booking_date || "") + " · " + (nearRec.amount_formatted || "")
             )
           );
         }
+      } else {
+        nearTd.textContent = "—";
       }
       tr.appendChild(nearTd);
-      tr.appendChild(el("td", "", item.detail || "—"));
 
-      var revTd = el("td", "");
-      if (item.reason_code === "MANUAL_ACKNOWLEDGED") {
+      if (hasEnrichment) {
+        var recAmt = rec && rec.amount_formatted ? rec.amount_formatted : "—";
+        tr.appendChild(
+          el("td", "col-num strong" + (recAmt.indexOf("-") !== -1 ? " val-neg" : ""), recAmt)
+        );
+      }
+
+      var revTd = el("td", "col-action");
+      if (isAckApplied) {
         revTd.appendChild(el("span", "badge badge-confirmed", "Reconhecido"));
       } else {
         var aKey = ackKey(item.side, item.record_id);
         var isAcked = Boolean(selectedAcks[aKey]);
-        var ackWrap = el("div", "ack-cell");
+        var ackWrap = el("div", "row-action-stack");
         var ackBtn = el(
           "button",
-          isAcked ? "btn-ack is-selected" : "btn-ack",
-          isAcked ? "Reconhecido ✓" : "Reconhecer"
+          isAcked ? "btn-seg btn-row btn-ack is-selected" : "btn-seg btn-row btn-ack",
+          isAcked ? "Reconhecido" : "Reconhecer"
         );
         ackBtn.type = "button";
         ackBtn.setAttribute("aria-pressed", isAcked ? "true" : "false");
@@ -2460,8 +2417,8 @@ _JS = """
         if (isAcked) {
           var ackReason = el("input", "reason-input");
           ackReason.type = "text";
-          ackReason.placeholder = "Motivo (opcional)";
-          ackReason.setAttribute("aria-label", "Motivo (opcional)");
+          ackReason.placeholder = "Motivo";
+          ackReason.setAttribute("aria-label", "Motivo");
           ackReason.value = ackReasons[aKey] || "";
           ackReason.addEventListener("input", function () {
             ackReasons[aKey] = ackReason.value || "";
@@ -2469,7 +2426,7 @@ _JS = """
           ackWrap.appendChild(ackReason);
         }
         if (item.has_redacted_ids) {
-          ackWrap.appendChild(el("span", "muted", "ID mascarado"));
+          ackWrap.appendChild(el("span", "cell-sub status-warn", "ID mascarado"));
         }
         revTd.appendChild(ackWrap);
       }
@@ -2494,13 +2451,19 @@ _JS = """
       return null;
     }
     var section = el("section", "report-section");
-    section.appendChild(el("h2", "section-title", "Quarentena (" + filtered.length + ")"));
+    section.appendChild(makeSectionHead("Quarentena", filtered.length));
     var wrap = el("div", "table-wrap");
     var table = el("table", "data-table");
     var thead = el("thead", "");
     var hRow = el("tr", "");
-    ["Lado", "Arquivo", "Linha", "Código de erro", "Campo"].forEach(function (label) {
-      hRow.appendChild(el("th", "", label));
+    [
+      { label: "Lado", cls: "" },
+      { label: "Arquivo", cls: "" },
+      { label: "Linha", cls: "col-num" },
+      { label: "Erro", cls: "" },
+      { label: "Campo", cls: "" }
+    ].forEach(function (c) {
+      hRow.appendChild(el("th", c.cls, c.label));
     });
     thead.appendChild(hRow);
     table.appendChild(thead);
@@ -2508,13 +2471,11 @@ _JS = """
     var tbody = el("tbody", "");
     filtered.forEach(function (item) {
       var tr = el("tr", "");
-      var sideTd = el("td", "");
-      sideTd.appendChild(el("span", "badge badge-quarantined", item.side));
-      tr.appendChild(sideTd);
+      tr.appendChild(el("td", "status-neg", item.side));
       tr.appendChild(el("td", "mono", item.source_name));
-      tr.appendChild(el("td", "mono", item.row_number));
+      tr.appendChild(el("td", "col-num", item.row_number));
       tr.appendChild(el("td", "mono", item.error_code));
-      tr.appendChild(el("td", "mono", item.field_name || "—"));
+      tr.appendChild(el("td", "mono muted", item.field_name || "—"));
       tbody.appendChild(tr);
     });
     table.appendChild(tbody);
@@ -2526,27 +2487,25 @@ _JS = """
   function render() {
     var q = norm(state.query).trim();
     var sections = [];
-    if (state.tab === "all" || state.tab === "confirmed") {
-      var s1 = renderConfirmed(report.confirmed || [], q);
-      if (s1) { sections.push(s1); }
-    }
     if (state.tab === "all" || state.tab === "ambiguous") {
-      var s2 = renderAmbiguous(report.ambiguous || [], q);
-      if (s2) { sections.push(s2); }
+      var sAmb = renderAmbiguous(report.ambiguous || [], q);
+      if (sAmb) { sections.push(sAmb); }
+    }
+    if (state.tab === "all" || state.tab === "confirmed") {
+      var sConf = renderConfirmed(report.confirmed || [], q);
+      if (sConf) { sections.push(sConf); }
     }
     if (state.tab === "all" || state.tab === "unmatched") {
-      var s3 = renderUnmatched(report.unmatched || [], q);
-      if (s3) { sections.push(s3); }
+      var sUnm = renderUnmatched(report.unmatched || [], q);
+      if (sUnm) { sections.push(sUnm); }
     }
     if (state.tab === "all" || state.tab === "quarantined") {
-      var s4 = renderQuarantined(report.quarantined || [], q);
-      if (s4) { sections.push(s4); }
+      var sQ = renderQuarantined(report.quarantined || [], q);
+      if (sQ) { sections.push(sQ); }
     }
     root.replaceChildren();
     if (!sections.length) {
-      root.appendChild(
-        el("div", "empty-state", "Nenhum item encontrado para o filtro selecionado.")
-      );
+      root.appendChild(el("div", "empty-state", "Nenhum item encontrado."));
       return;
     }
     sections.forEach(function (sec) {
@@ -2587,6 +2546,17 @@ _JS = """
       downloadDecisionsJson();
     });
   }
+
+  document.addEventListener("click", function (ev) {
+    if (auditPop && auditPop.open && !auditPop.contains(ev.target)) {
+      auditPop.open = false;
+    }
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape" && auditPop && auditPop.open) {
+      auditPop.open = false;
+    }
+  });
 
   updateReviewBar();
   render();
@@ -2749,7 +2719,6 @@ class HtmlResultExporter:
         clean_title = _clean_text(self._options.title, redact_pii=redact)
         esc_title = _esc(clean_title)
         audit = result.audit
-        metrics = result.metrics
 
         sorted_confirmed = sorted(
             result.confirmed,
@@ -2777,13 +2746,10 @@ class HtmlResultExporter:
         partial_banner = ""
         if sorted_quarantined:
             q_count = len(sorted_quarantined)
-            banner_msg = _esc(
-                f"Resultado parcial: {q_count} linha(s) de entrada foram enviadas para "
-                "quarentena por erro de formato ou validação e não participaram da conciliação."
-            )
+            banner_msg = _esc(f"{q_count} linha(s) em quarentena.")
             partial_banner = (
                 '<div class="banner-partial" role="alert">'
-                "<strong>Atenção — Resultado Parcial</strong>"
+                "<strong>Resultado Parcial</strong>"
                 f"<span>{banner_msg}</span>"
                 "</div>"
             )
@@ -2794,9 +2760,6 @@ class HtmlResultExporter:
             + len(sorted_unmatched)
             + len(sorted_quarantined)
         )
-        unmatched_total = metrics.left_unmatched + metrics.right_unmatched
-        confirmed_records = metrics.left_confirmed + metrics.right_confirmed
-        ambiguous_records = metrics.left_ambiguous + metrics.right_ambiguous
 
         fallback_html = _render_static_fallback_sections(
             confirmed=sorted_confirmed,
@@ -2812,27 +2775,30 @@ class HtmlResultExporter:
         financial_summary_rows = _compute_financial_summary(result, records)
         financial_summary_html = _render_financial_summary_html(financial_summary_rows)
 
-        review_bar_html = ""
-        if sorted_ambiguous or sorted_unmatched:
-            review_bar_html = (
-                '<section id="lastro-review-bar" class="review-bar" '
-                'aria-label="Revisão interativa">\n'
-                '<div class="review-bar-row">\n'
-                '<span id="lastro-review-count" class="review-count" aria-live="polite">'
-                "0 decisões selecionadas: 0 confirmações, 0 reconhecimentos</span>\n"
-                '<div class="review-controls">\n'
-                '<input id="lastro-reviewer" class="review-input" type="text" '
-                'placeholder="Revisor (opcional)" aria-label="Revisor (opcional)">\n'
-                '<button type="button" id="lastro-review-clear" class="btn-secondary" '
-                "disabled>Limpar seleções</button>\n"
-                '<button type="button" id="lastro-download-decisions" class="btn-primary" '
-                "disabled>Baixar decisions.json</button>\n"
-                "</div>\n"
-                "</div>\n"
-                '<div id="lastro-review-warning" class="review-warning" '
-                'role="alert" hidden></div>\n'
-                "</section>\n"
-            )
+        has_reviewables = bool(sorted_ambiguous or sorted_unmatched)
+        count_label = "1 item" if total_items == 1 else f"{total_items} itens"
+        review_controls_html = (
+            '<div id="lastro-review-controls" class="review-controls" hidden>\n'
+            '<input id="lastro-reviewer" class="review-input" type="text" '
+            'placeholder="Revisor" aria-label="Revisor">\n'
+            '<button type="button" id="lastro-review-clear" class="btn-ghost" '
+            "disabled>Limpar</button>\n"
+            "</div>\n"
+            if has_reviewables
+            else ""
+        )
+        download_btn_html = (
+            '<button type="button" id="lastro-download-decisions" class="btn-primary" '
+            "hidden disabled>Baixar decisions.json</button>\n"
+            if has_reviewables
+            else ""
+        )
+        quarantined_tab_html = (
+            '<button type="button" class="tab-btn" role="tab" aria-selected="false" '
+            f'data-tab="quarantined">Quarentena ({len(sorted_quarantined)})</button>\n'
+            if sorted_quarantined
+            else ""
+        )
 
         esc_engine = _esc(_clean_engine_version(audit.engine_version, redact_pii=redact))
         esc_schema = _esc(_clean_schema_version(audit.schema_version, redact_pii=redact))
@@ -2840,16 +2806,19 @@ class HtmlResultExporter:
         esc_left_sha = _esc(_clean_sha256_metadata(audit.left_source_sha256, redact_pii=redact))
         esc_right_sha = _esc(_clean_sha256_metadata(audit.right_source_sha256, redact_pii=redact))
 
-        privacy_pill = (
-            '<span class="meta-pill meta-pill-privacy">'
-            "privacidade: ativa (texto livre oculto)</span>\n"
+        privacy_indicator = (
+            '<span class="privacy-status">Privacidade ativa</span>\n'
             if redact
-            else ""
+            else '<span class="privacy-status">Texto completo</span>\n'
         )
-        search_placeholder = (
-            "Filtrar por ID, data, valor, regra ou motivo..."
-            if redact
-            else "Filtrar por ID, data, valor, descrição, regra ou motivo..."
+        brand_svg = (
+            '<svg width="24" height="24" viewBox="0 0 24 24" fill="none">'
+            '<rect width="24" height="24" rx="6" fill="#2563eb"/>'
+            '<path d="M9.6 16.5L13.1 7.5" stroke="#ffffff" stroke-width="2.1" '
+            'stroke-linecap="round"/>'
+            '<path d="M13.7 16.5L15.7 11.4" stroke="#ffffff" stroke-width="2.1" '
+            'stroke-linecap="round"/>'
+            "</svg>"
         )
 
         document = (
@@ -2863,108 +2832,74 @@ class HtmlResultExporter:
             f"<style>\n{_CSS}\n</style>\n"
             "</head>\n"
             "<body>\n"
-            '<main class="page">\n'
-            '<header class="header">\n'
-            "<div>\n"
-            '<div class="brand-kicker">Lastro · Conciliação Determinística Offline</div>\n'
-            f"<h1>{esc_title}</h1>\n"
+            '<header class="topbar">\n'
+            '<div class="topbar-inner">\n'
+            '<div class="topbar-left">\n'
+            '<div class="brand">\n'
+            f'<span class="brand-mark" aria-hidden="true">{brand_svg}</span>\n'
+            '<span class="brand-name">Lastro<span class="brand-dot">.</span></span>\n'
             "</div>\n"
-            '<div class="header-meta">\n'
-            f'<span class="meta-pill mono">motor: {esc_engine}</span>\n'
-            f'<span class="meta-pill mono">schema: {esc_schema}</span>\n'
-            f'<span class="meta-pill mono">seed: {audit.seed}</span>\n'
-            f"{privacy_pill}"
+            '<span class="topbar-sep" aria-hidden="true"></span>\n'
+            f'<h1 class="topbar-title">{esc_title}</h1>\n'
+            "</div>\n"
+            f"{privacy_indicator}"
             "</div>\n"
             "</header>\n"
+            '<main class="page">\n'
             f"{partial_banner}\n"
-            '<section class="summary-grid" aria-label="Resumo da conciliação">\n'
-            '<div class="summary-panel">\n'
-            '<h2 class="summary-panel-title">Grupos e Casos</h2>\n'
-            '<div class="kpi-row">\n'
-            '<div class="kpi-card is-confirmed">'
-            '<div class="kpi-label">Confirmados</div>'
-            f'<div class="kpi-value">{metrics.confirmed_groups}</div>'
-            '<div class="kpi-sub">grupos</div></div>\n'
-            '<div class="kpi-card is-ambiguous">'
-            '<div class="kpi-label">Em revisão</div>'
-            f'<div class="kpi-value">{metrics.ambiguous_cases}</div>'
-            f'<div class="kpi-sub">orçamento: {metrics.budget_exceeded_cases}</div></div>\n'
-            '<div class="kpi-card is-unmatched">'
-            '<div class="kpi-label">Sem vínculo</div>'
-            f'<div class="kpi-value">{unmatched_total}</div>'
-            '<div class="kpi-sub">órfãos</div></div>\n'
-            '<div class="kpi-card is-quarantined">'
-            '<div class="kpi-label">Quarentena</div>'
-            f'<div class="kpi-value">{metrics.quarantined_total}</div>'
-            '<div class="kpi-sub">linhas</div></div>\n'
-            "</div>\n"
-            "</div>\n"
-            '<div class="summary-panel">\n'
-            '<h2 class="summary-panel-title">Registros (Esquerda / Direita)</h2>\n'
-            '<div class="kpi-row">\n'
-            '<div class="kpi-card is-confirmed">'
-            '<div class="kpi-label">Confirmados</div>'
-            f'<div class="kpi-value">{confirmed_records}</div>'
-            f'<div class="kpi-sub">E {metrics.left_confirmed} · '
-            f"D {metrics.right_confirmed}</div></div>\n"
-            '<div class="kpi-card is-ambiguous">'
-            '<div class="kpi-label">Em revisão</div>'
-            f'<div class="kpi-value">{ambiguous_records}</div>'
-            f'<div class="kpi-sub">E {metrics.left_ambiguous} · '
-            f"D {metrics.right_ambiguous}</div></div>\n"
-            '<div class="kpi-card is-unmatched">'
-            '<div class="kpi-label">Sem vínculo</div>'
-            f'<div class="kpi-value">{unmatched_total}</div>'
-            f'<div class="kpi-sub">E {metrics.left_unmatched} · '
-            f"D {metrics.right_unmatched}</div></div>\n"
-            '<div class="kpi-card">'
-            '<div class="kpi-label">Total ativo</div>'
-            f'<div class="kpi-value">{metrics.left_total + metrics.right_total}</div>'
-            f'<div class="kpi-sub">E {metrics.left_total} · '
-            f"D {metrics.right_total}</div></div>\n"
-            "</div>\n"
-            "</div>\n"
-            "</section>\n"
             f"{financial_summary_html}"
             '<section class="toolbar" aria-label="Filtros do relatório">\n'
+            '<input id="lastro-search" class="search-input" type="search" '
+            'placeholder="Filtrar..." aria-label="Filtrar itens do relatório">\n'
             '<div class="tabs" role="tablist">\n'
             f'<button type="button" class="tab-btn is-active" role="tab" aria-selected="true" '
             f'data-tab="all">Todos ({total_items})</button>\n'
             f'<button type="button" class="tab-btn" role="tab" aria-selected="false" '
             f'data-tab="confirmed">Confirmados ({len(sorted_confirmed)})</button>\n'
             f'<button type="button" class="tab-btn" role="tab" aria-selected="false" '
-            f'data-tab="ambiguous">Em revisão ({len(sorted_ambiguous)})</button>\n'
+            f'data-tab="ambiguous">Revisão ({len(sorted_ambiguous)})</button>\n'
             f'<button type="button" class="tab-btn" role="tab" aria-selected="false" '
             f'data-tab="unmatched">Sem vínculo ({len(sorted_unmatched)})</button>\n'
-            f'<button type="button" class="tab-btn" role="tab" aria-selected="false" '
-            f'data-tab="quarantined">Quarentena ({len(sorted_quarantined)})</button>\n'
-            "</div>\n"
-            '<div class="search-box">\n'
-            '<input id="lastro-search" class="search-input" type="search" '
-            f'placeholder="{search_placeholder}" '
-            'aria-label="Filtrar itens do relatório">\n'
+            f"{quarantined_tab_html}"
             "</div>\n"
             "</section>\n"
-            f"{review_bar_html}"
             f'<div id="lastro-items">{fallback_html}</div>\n'
-            '<details class="audit-details">\n'
-            "<summary>Auditoria e Reprodutibilidade</summary>\n"
+            "</main>\n"
+            '<footer class="report-footer">\n'
+            '<div class="footer-inner">\n'
+            '<div class="footer-row">\n'
+            '<div class="footer-left">\n'
+            f'<span id="lastro-review-count" class="footer-count" aria-live="polite">'
+            f"{count_label}</span>\n"
+            f"{review_controls_html}"
+            "</div>\n"
+            '<div class="footer-right">\n'
+            '<details id="lastro-audit-pop" class="audit-pop">\n'
+            '<summary class="btn-ghost">Auditoria</summary>\n'
+            '<div class="audit-panel">\n'
             '<div class="audit-grid">\n'
-            '<div class="audit-item"><span class="field-label">Versão do motor</span>'
+            '<div class="audit-item"><span class="field-label">Motor</span>'
             f'<span class="mono">{esc_engine}</span></div>\n'
-            '<div class="audit-item"><span class="field-label">Versão do schema</span>'
+            '<div class="audit-item"><span class="field-label">Schema</span>'
             f'<span class="mono">{esc_schema}</span></div>\n'
             '<div class="audit-item"><span class="field-label">Seed</span>'
             f'<span class="mono">{audit.seed}</span></div>\n'
-            '<div class="audit-item"><span class="field-label">Config fingerprint (SHA-256)</span>'
+            '<div class="audit-item"><span class="field-label">Config SHA-256</span>'
             f'<span class="mono">{esc_cfg_fp}</span></div>\n'
-            '<div class="audit-item"><span class="field-label">Fonte esquerda (SHA-256)</span>'
+            '<div class="audit-item"><span class="field-label">Esquerda SHA-256</span>'
             f'<span class="mono">{esc_left_sha}</span></div>\n'
-            '<div class="audit-item"><span class="field-label">Fonte direita (SHA-256)</span>'
+            '<div class="audit-item"><span class="field-label">Direita SHA-256</span>'
             f'<span class="mono">{esc_right_sha}</span></div>\n'
             "</div>\n"
+            "</div>\n"
             "</details>\n"
-            "</main>\n"
+            f"{download_btn_html}"
+            "</div>\n"
+            "</div>\n"
+            '<div id="lastro-review-warning" class="review-warning" '
+            'role="alert" hidden></div>\n'
+            "</div>\n"
+            "</footer>\n"
             f'<script id="lastro-report-data" type="application/json">{safe_json}</script>\n'
             f"<script>\n{_JS}\n</script>\n"
             "</body>\n"
