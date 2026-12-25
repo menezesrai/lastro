@@ -115,9 +115,13 @@ def _supports_explicit_kwarg(func: object, kwarg_name: str) -> bool:
     )
 
 
+def _is_windows() -> bool:
+    return sys.platform == "win32"
+
+
 def _set_windows_app_user_model_id() -> None:
     """Associate the desktop process with its own taskbar identity on Windows."""
-    if sys.platform != "win32":
+    if not _is_windows():
         return
     windll = getattr(ctypes, "windll", None)
     if windll is None:
@@ -177,7 +181,7 @@ class _Win32IconHelper:
         self._handles: list[int] = []
 
     def apply(self, window: object) -> bool:
-        if sys.platform != "win32" or self._icon_path is None or not self._icon_path.is_file():
+        if not _is_windows() or self._icon_path is None or not self._icon_path.is_file():
             return False
         windll = getattr(ctypes, "windll", None)
         if windll is None:
@@ -236,7 +240,7 @@ class _Win32IconHelper:
             return False
 
     def cleanup(self) -> None:
-        if sys.platform != "win32":
+        if not _is_windows():
             return
         windll = getattr(ctypes, "windll", None)
         if windll is None:
@@ -389,7 +393,7 @@ def run_ui_desktop(
                 win_ref = window
                 shown_ev += lambda: helper_ref.apply(win_ref)
 
-            gui_backend = "edgechromium" if sys.platform == "win32" else None
+            gui_backend = "edgechromium" if _is_windows() else None
             if resolved_icon is not None and _supports_explicit_kwarg(
                 webview_mod.start, "icon"
             ):
