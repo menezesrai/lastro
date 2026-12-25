@@ -28,8 +28,10 @@ from lastro.domain.invariants import (
     verify_quarantine_invariants,
     verify_reconciliation_invariants,
 )
+from lastro.domain.overrides import ManualDecisions
 from lastro.domain.records import CanonicalRecord, QuarantineRecord, Side
 from lastro.engine.audit import SCHEMA_VERSION, build_audit_metadata
+from lastro.engine.manual_overrides import resolve_manual_decisions
 from lastro.ports.matching import (
     BlockingComponent,
     CandidateGenerator,
@@ -560,19 +562,48 @@ class ReconciliationPipeline:
         quarantined: Sequence[QuarantineRecord] = (),
         left_source_sha256: str | None = None,
         right_source_sha256: str | None = None,
+        manual_decisions: ManualDecisions | None = None,
     ) -> ReconciliationResult:
         """Execute Blocking -> Candidate Generation -> Resolution -> Diagnostics -> Invariants."""
         sorted_left, left_by_id = _validate_and_sort_inputs(left, Side.LEFT)
         sorted_right, right_by_id = _validate_and_sort_inputs(right, Side.RIGHT)
         verify_quarantine_invariants(sorted_left, sorted_right, quarantined)
 
-        raw_components = self._blocker.build_components(sorted_left, sorted_right, config)
+        manual_confirmed: tuple[MatchDecision, ...] = ()
+        manual_unmatched: tuple[UnmatchedRecord, ...] = ()
+        if manual_decisions is not None:
+            resolved_manual = resolve_manual_decisions(
+                left_by_id,
+                right_by_id,
+                quarantined,
+                config,
+                manual_decisions,
+            )
+            manual_confirmed = resolved_manual.confirmed
+            manual_unmatched = resolved_manual.unmatched
+            remaining_left = tuple(
+                rec for rec in sorted_left if rec.record_id not in resolved_manual.consumed_left_ids
+            )
+            remaining_right = tuple(
+                rec
+                for rec in sorted_right
+                if rec.record_id not in resolved_manual.consumed_right_ids
+            )
+            remaining_left_by_id = {rec.record_id: rec for rec in remaining_left}
+            remaining_right_by_id = {rec.record_id: rec for rec in remaining_right}
+        else:
+            remaining_left = sorted_left
+            remaining_right = sorted_right
+            remaining_left_by_id = left_by_id
+            remaining_right_by_id = right_by_id
+
+        raw_components = self._blocker.build_components(remaining_left, remaining_right, config)
         canonical_components = sorted(
             (_canonicalize_component(comp) for comp in raw_components),
             key=_component_sort_key,
         )
 
-        confirmed_list: list[MatchDecision] = []
+        confirmed_list: list[MatchDecision] = list(manual_confirmed)
         ambiguous_list: list[AmbiguousCase] = []
         covered_left_ids: set[str] = set()
         covered_right_ids: set[str] = set()
@@ -584,8 +615,8 @@ class ReconciliationPipeline:
             comp_left_ids, comp_right_ids = _validate_component_membership(
                 component,
                 comp_idx,
-                left_by_id,
-                right_by_id,
+                remaining_left_by_id,
+                remaining_right_by_id,
                 covered_left_ids,
                 covered_right_ids,
             )
@@ -681,8 +712,8 @@ class ReconciliationPipeline:
                 comp_idx,
                 comp_left_ids,
                 comp_right_ids,
-                left_by_id,
-                right_by_id,
+                remaining_left_by_id,
+                remaining_right_by_id,
             )
 
             if budget.is_interrupted():
@@ -743,8 +774,8 @@ class ReconciliationPipeline:
                 comp_idx,
                 comp_left_ids,
                 comp_right_ids,
-                left_by_id,
-                right_by_id,
+                remaining_left_by_id,
+                remaining_right_by_id,
             )
 
             component_scopes.append(
@@ -758,14 +789,14 @@ class ReconciliationPipeline:
             confirmed_list.extend(resolution.confirmed)
             ambiguous_list.extend(resolution.ambiguous)
             residual_left_records.extend(
-                left_by_id[lid] for lid in resolution.unmatched_left_ids
+                remaining_left_by_id[lid] for lid in resolution.unmatched_left_ids
             )
             residual_right_records.extend(
-                right_by_id[rid] for rid in resolution.unmatched_right_ids
+                remaining_right_by_id[rid] for rid in resolution.unmatched_right_ids
             )
 
-        isolated_left = [rec for rec in sorted_left if rec.record_id not in covered_left_ids]
-        isolated_right = [rec for rec in sorted_right if rec.record_id not in covered_right_ids]
+        isolated_left = [rec for rec in remaining_left if rec.record_id not in covered_left_ids]
+        isolated_right = [rec for rec in remaining_right if rec.record_id not in covered_right_ids]
 
         unmatched_left_input = tuple(
             sorted([*isolated_left, *residual_left_records], key=lambda r: r.record_id)
@@ -797,7 +828,7 @@ class ReconciliationPipeline:
             config,
         )
         unmatched_sorted = tuple(
-            sorted(raw_unmatched, key=lambda u: (u.side.value, u.record_id))
+            sorted([*manual_unmatched, *raw_unmatched], key=lambda u: (u.side.value, u.record_id))
         )
         quarantined_sorted = tuple(
             sorted(
@@ -846,6 +877,7 @@ class ReconciliationPipeline:
                 result,
                 config,
                 component_scopes=tuple(component_scopes),
+                manual_decisions=manual_decisions,
             )
 
         return result

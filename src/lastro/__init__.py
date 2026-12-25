@@ -42,6 +42,11 @@ from lastro.domain.money import (
     Money,
     RoundingMode,
 )
+from lastro.domain.overrides import (
+    ManualAcknowledgeOverride,
+    ManualConfirmOverride,
+    ManualDecisions,
+)
 from lastro.domain.records import (
     CanonicalRecord,
     QuarantineRecord,
@@ -71,6 +76,9 @@ __all__ = [
     "InputSecurityError",
     "InvariantViolationError",
     "LastroError",
+    "ManualAcknowledgeOverride",
+    "ManualConfirmOverride",
+    "ManualDecisions",
     "MatchCardinality",
     "MatchDecision",
     "Money",

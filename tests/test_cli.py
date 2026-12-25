@@ -6,6 +6,7 @@ import ast
 import json
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from lastro.cli import (
     main,
 )
 from lastro.domain.errors import InvariantViolationError
+from lastro.io import load_run_config
 
 
 def _write_text(path: Path, content: str) -> Path:
@@ -1974,7 +1976,7 @@ csv_delimiter = ","
         cap_ov = capsys.readouterr()
         assert code_override == EXIT_OK
         assert cap_ov.err == ""
-        assert "csv_output: written" in cap_ov.out
+        assert "csv_output  : written" in cap_ov.out
         assert str(csv_override) not in cap_ov.out
         assert "linhas ignoradas (filtro): 1" in cap_ov.out
 
@@ -2048,7 +2050,7 @@ csv_delimiter = ","
         assert "linhas ignoradas (filtro): 1" in cap.out
         assert "json_output : written" in cap.out
         assert "html_output : written" in cap.out
-        assert "csv_output: written" in cap.out
+        assert "csv_output  : written" in cap.out
         assert str(csv_out) not in cap.out
 
         assert json_out.exists()
@@ -2200,14 +2202,713 @@ csv_delimiter = ","
         assert str(right_csv) not in combined
 
 
+def _write_minimal_xlsx(
+    path: Path,
+    *,
+    sheets: list[tuple[str, list[list[str]]]],
+) -> Path:
+    ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ns_pkg = "http://schemas.openxmlformats.org/package/2006/relationships"
+    sheet_tags = "".join(
+        f'<sheet name="{name}" sheetId="{idx}" r:id="rId{idx}"/>'
+        for idx, (name, _) in enumerate(sheets, start=1)
+    )
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<workbook xmlns="{ns_main}" xmlns:r="{ns_rel}">'
+        f"<sheets>{sheet_tags}</sheets></workbook>"
+    )
+    rel_tags = "".join(
+        f'<Relationship Id="rId{idx}" Type="{ns_rel}/worksheet" '
+        f'Target="worksheets/sheet{idx}.xml"/>'
+        for idx in range(1, len(sheets) + 1)
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<Relationships xmlns="{ns_pkg}">{rel_tags}</Relationships>'
+    )
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("xl/workbook.xml", workbook_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+        for idx, (_, rows) in enumerate(sheets, start=1):
+            row_xml_parts: list[str] = []
+            for r_num, row_vals in enumerate(rows, start=1):
+                cell_parts: list[str] = []
+                for c_idx, val in enumerate(row_vals):
+                    col_letter = chr(ord("A") + c_idx)
+                    cell_parts.append(
+                        f'<c r="{col_letter}{r_num}" t="inlineStr"><is><t>{val}</t></is></c>'
+                    )
+                row_xml_parts.append(f'<row r="{r_num}">{"".join(cell_parts)}</row>')
+            sheet_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                f'<worksheet xmlns="{ns_main}"><sheetData>{"".join(row_xml_parts)}'
+                "</sheetData></worksheet>"
+            )
+            zf.writestr(f"xl/worksheets/sheet{idx}.xml", sheet_xml)
+    return path
+
+
+class TestCliInit:
+    @pytest.mark.parametrize("preset", ["default", "bradesco", "inter", "stone", "stripe"])
+    def test_init_generates_valid_loadable_config_for_all_presets(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        preset: str,
+    ) -> None:
+        out_path = tmp_path / f"lastro_{preset}.toml"
+        code = main(
+            ["init", "--preset", preset, "--out", str(out_path), "--base-dir", str(tmp_path)]
+        )
+        cap = capsys.readouterr()
+        assert code == EXIT_OK
+        assert cap.err == ""
+        assert f"preset={preset}" in cap.out
+        assert "config_output: written" in cap.out
+        assert str(out_path) not in cap.out
+        assert out_path.exists()
+
+        parsed = load_run_config(out_path, base_dir=tmp_path)
+        assert parsed.engine == "global"
+
+    def test_init_accepts_output_alias(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        out_path = tmp_path / "lastro.toml"
+        code = main(["init", "--preset", "default", "--output", str(out_path)])
+        cap = capsys.readouterr()
+        assert code == EXIT_OK
+        assert cap.err == ""
+        assert "preset=default" in cap.out
+        assert "config_output: written" in cap.out
+        assert str(out_path) not in cap.out
+        assert out_path.exists()
+
+        parsed = load_run_config(out_path, base_dir=tmp_path)
+        assert parsed.engine == "global"
+        assert parsed.holidays_preset == "br_national"
+
+    def test_init_enforces_overwrite_base_dir_and_never_echoes_sensitive_paths(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        cpf = "123.456.789-01"
+        email = "financeiro@cliente.example"
+        sandbox = tmp_path / f"dir_{cpf}_{email}"
+        sandbox.mkdir()
+        target = sandbox / "lastro.toml"
+
+        code_first = main(["init", "--out", str(target), "--base-dir", str(sandbox)])
+        cap_first = capsys.readouterr()
+        assert code_first == EXIT_OK
+        assert cpf not in cap_first.out
+        assert email not in cap_first.out
+        assert str(target) not in cap_first.out
+
+        # Refuses overwrite without --overwrite
+        code_dup = main(["init", "--out", str(target), "--base-dir", str(sandbox)])
+        cap_dup = capsys.readouterr()
+        assert code_dup == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[OVERWRITE_NOT_ALLOWED]" in cap_dup.err
+        assert cpf not in cap_dup.out + cap_dup.err
+        assert email not in cap_dup.out + cap_dup.err
+
+        # Accepts overwrite with --overwrite
+        code_over = main(
+            [
+                "init",
+                "--preset",
+                "stone",
+                "--out",
+                str(target),
+                "--base-dir",
+                str(sandbox),
+                "--overwrite",
+            ]
+        )
+        cap_over = capsys.readouterr()
+        assert code_over == EXIT_OK
+        assert "preset=stone" in cap_over.out
+        assert load_run_config(target, base_dir=sandbox).fee_rules is not None
+
+        # Refuses traversal outside --base-dir
+        code_trav = main(
+            ["init", "--out", str(tmp_path / "escape.toml"), "--base-dir", str(sandbox)]
+        )
+        cap_trav = capsys.readouterr()
+        assert code_trav == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[PATH_TRAVERSAL]" in cap_trav.err
+
+        # Refuses directory target
+        code_dir = main(["init", "--out", str(sandbox), "--base-dir", str(tmp_path)])
+        cap_dir = capsys.readouterr()
+        assert code_dir == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[TARGET_IS_DIRECTORY]" in cap_dir.err
+
+
+class TestCliXlsxAndHolidays:
+    def test_run_e2e_xlsx_vs_ofx_across_carnaval_with_holidays_preset_and_exports(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # Left ERP (.xlsx): sale on Friday 2026-02-13 (pre-Carnaval)
+        # Right Bank (.ofx): settlement on Thursday 2026-02-19 (D+2 business days with br_national)
+        erp_xlsx = _write_minimal_xlsx(
+            tmp_path / "erp.xlsx",
+            sheets=[
+                ("Capa", [["Resumo"]]),
+                (
+                    "Vendas",
+                    [
+                        ["Data", "Valor", "Descricao"],
+                        ["13/02/2026", "R$ 1.250,00", "Venda Cartao Loja"],
+                    ],
+                ),
+            ],
+        )
+        bank_ofx = _write_text(
+            tmp_path / "extrato.ofx",
+            "OFXHEADER:100\r\n"
+            "DATA:OFXSGML\r\n"
+            "VERSION:102\r\n"
+            "SECURITY:NONE\r\n"
+            "ENCODING:USASCII\r\n"
+            "CHARSET:1252\r\n"
+            "COMPRESSION:NONE\r\n"
+            "OLDFILEUID:NONE\r\n"
+            "NEWFILEUID:NONE\r\n"
+            "\r\n"
+            "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>"
+            "<CURDEF>BRL"
+            "<BANKTRANLIST>"
+            "<STMTTRN>"
+            "<TRNTYPE>CREDIT"
+            "<DTPOSTED>20260219120000[-3:BRT]"
+            "<TRNAMT>1250.00"
+            "<FITID>OFX-CARNAVAL-1"
+            "<MEMO>LIQUIDACAO CARTAO"
+            "</STMTTRN>"
+            "</BANKTRANLIST>"
+            "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>\r\n",
+        )
+        csv_out = tmp_path / "resultado.csv"
+        html_out = tmp_path / "relatorio.html"
+
+        code = main(
+            [
+                "run",
+                "--left",
+                str(erp_xlsx),
+                "--right",
+                str(bank_ofx),
+                "--left-sheet",
+                "Vendas",
+                "--left-date-col",
+                "Data",
+                "--left-amount-col",
+                "Valor",
+                "--left-desc-col",
+                "Descricao",
+                "--left-date-format",
+                "br",
+                "--left-decimal-convention",
+                "br",
+                "--days-before",
+                "0",
+                "--days-after",
+                "2",
+                "--calendar-mode",
+                "business",
+                "--holidays-preset",
+                "br_national",
+                "--csv-out",
+                str(csv_out),
+                "--html-out",
+                str(html_out),
+            ]
+        )
+        cap = capsys.readouterr()
+        assert code == EXIT_OK
+        assert cap.err == ""
+        assert "Confirmados : 1 grupo(s)" in cap.out
+        assert "csv_output  : written" in cap.out
+        assert "html_output : written" in cap.out
+        assert csv_out.exists()
+        assert html_out.exists()
+        assert "125000" in csv_out.read_bytes().decode("utf-8-sig")
+
+    def test_run_holidays_cli_overrides_toml_precedence(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        left_csv = _write_text(tmp_path / "l.csv", "date,amount\n2026-04-17,100.00\n")
+        right_csv = _write_text(tmp_path / "r.csv", "date,amount\n2026-04-22,100.00\n")
+        cfg_toml = _write_text(
+            tmp_path / "lastro.toml",
+            """
+[window]
+days_before = 0
+days_after = 2
+calendar_mode = "business"
+holidays_preset = "br_national"
+""",
+        )
+
+        # With TOML br_national -> Tiradentes (2026-04-21) skipped -> D+2 matches!
+        code_toml = main(
+            ["run", "--left", str(left_csv), "--right", str(right_csv), "--config", str(cfg_toml)]
+        )
+        out_toml = capsys.readouterr().out
+        assert code_toml == EXIT_OK
+        assert "Confirmados : 1 grupo(s)" in out_toml
+
+        # CLI --holidays-preset none overrides TOML -> D+3 business days -> unmatched!
+        code_none = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--config",
+                str(cfg_toml),
+                "--holidays-preset",
+                "none",
+            ]
+        )
+        out_none = capsys.readouterr().out
+        assert code_none == EXIT_OK
+        assert "Confirmados : 0 grupo(s)" in out_none
+
+        # CLI --holiday 2026-04-21 with --holidays-preset none -> D+2 matches!
+        code_custom = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--config",
+                str(cfg_toml),
+                "--holidays-preset",
+                "none",
+                "--holiday",
+                "2026-04-21",
+            ]
+        )
+        out_custom = capsys.readouterr().out
+        assert code_custom == EXIT_OK
+        assert "Confirmados : 1 grupo(s)" in out_custom
+
+        # Invalid --holiday exits with EXIT_CONFIG_ERROR without echoing bad value
+        code_bad = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--holiday",
+                "21/04/2026",
+            ]
+        )
+        err_bad = capsys.readouterr().err
+        assert code_bad == EXIT_CONFIG_ERROR
+        assert "[INVALID_HOLIDAY_DATE]" in err_bad
+        assert "21/04/2026" not in err_bad
+
+
+class TestCliIdColumnsAndSecurity:
+    def test_id_col_two_step_decisions_precedence_and_xlsx(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        left_csv = _write_text(
+            tmp_path / "erp.csv",
+            "id;data;valor;descricao\n"
+            "E01;02/06/2026;1.250,00;Recebimento NF 8001\n"
+            "E07;11/06/2026;100,00;Fatura 9001\n"
+            "E08;11/06/2026;60,00;Recebimento NF 8008\n"
+            "E09;11/06/2026;40,00;Recebimento NF 8009\n",
+        )
+        right_csv = _write_text(
+            tmp_path / "banco.csv",
+            "id_b;data;valor;descricao\n"
+            "B01;02/06/2026;1.250,00;PIX RECEBIDO\n"
+            "B07;11/06/2026;100,00;PIX RECEBIDO A CONFERIR\n"
+            "B09;19/06/2026;-29,90;TARIFA MANUTENCAO\n",
+        )
+        json_step1 = tmp_path / "step1.json"
+
+        # Step 1: discover ambiguous IDs directly as E07/E08/E09 and B07/B09
+        code_1 = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--date-col",
+                "data",
+                "--amount-col",
+                "valor",
+                "--desc-col",
+                "descricao",
+                "--left-id-col",
+                "id",
+                "--right-id-col",
+                "id_b",
+                "--date-format",
+                "br",
+                "--decimal-convention",
+                "br",
+                "--json-out",
+                str(json_step1),
+            ]
+        )
+        cap_1 = capsys.readouterr()
+        assert code_1 == EXIT_OK
+        assert cap_1.err == ""
+        p1 = json.loads(json_step1.read_text(encoding="utf-8"))
+        assert p1["metrics"]["confirmed_groups"] == 1
+        assert p1["metrics"]["ambiguous_cases"] == 1
+        assert p1["confirmed"][0]["left_ids"] == ["E01"]
+        assert p1["confirmed"][0]["right_ids"] == ["B01"]
+        assert p1["ambiguous"][0]["left_ids"] == ["E07", "E08", "E09"]
+        assert p1["ambiguous"][0]["right_ids"] == ["B07"]
+
+        # Step 2: apply manual decisions using E08, E09, B07 and acknowledge B09
+        decisions_path = _write_text(
+            tmp_path / "decisions.json",
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "confirm": [
+                        {
+                            "left_ids": ["E08", "E09"],
+                            "right_ids": ["B07"],
+                            "reason": "Comprovado no extrato",
+                            "reviewer": "ana@empresa.example",
+                        }
+                    ],
+                    "acknowledge_unmatched": [
+                        {
+                            "side": "RIGHT",
+                            "record_id": "B09",
+                            "reason": "Tarifa conta PJ",
+                            "reviewer": "ana@empresa.example",
+                        }
+                    ],
+                }
+            ),
+        )
+        cfg_toml = _write_text(
+            tmp_path / "lastro.toml",
+            """
+[left]
+date_format = "br"
+decimal_convention = "br"
+date_col = "data"
+amount_col = "valor"
+desc_col = "descricao"
+id_col = "id"
+
+[right]
+date_format = "br"
+decimal_convention = "br"
+date_col = "data"
+amount_col = "valor"
+desc_col = "descricao"
+record_id_col = "coluna_errada_sobrescrita"
+""",
+        )
+        json_step2 = tmp_path / "step2.json"
+        html_step2 = tmp_path / "step2.html"
+        csv_step2 = tmp_path / "step2.csv"
+
+        # CLI --right-id-col overrides TOML record_id_col (defaults < TOML < CLI)
+        code_2 = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--config",
+                str(cfg_toml),
+                "--right-id-col",
+                "id_b",
+                "--decisions",
+                str(decisions_path),
+                "--json-out",
+                str(json_step2),
+                "--html-out",
+                str(html_step2),
+                "--csv-out",
+                str(csv_step2),
+            ]
+        )
+        cap_2 = capsys.readouterr()
+        assert code_2 == EXIT_OK
+        assert cap_2.err == ""
+        assert "overrides manuais: 1 confirmados, 1 reconhecidos" in cap_2.out
+        assert "  json_output : written" in cap_2.out
+        assert "  html_output : written" in cap_2.out
+        assert "  csv_output  : written" in cap_2.out
+
+        p2 = json.loads(json_step2.read_text(encoding="utf-8"))
+        assert p2["metrics"]["confirmed_groups"] == 2
+        assert p2["metrics"]["ambiguous_cases"] == 0
+        manual_groups = [c for c in p2["confirmed"] if c["rule_name"] == "manual_override"]
+        assert len(manual_groups) == 1
+        assert manual_groups[0]["left_ids"] == ["E08", "E09"]
+        assert manual_groups[0]["right_ids"] == ["B07"]
+        unmatched_map = {(u["side"], u["record_id"]): u["reason_code"] for u in p2["unmatched"]}
+        assert unmatched_map[("RIGHT", "B09")] == "MANUAL_ACKNOWLEDGED"
+        assert ("LEFT", "E07") in unmatched_map
+
+        # Reviewer/reason PII never leaks in stdout/stderr/HTML/CSV
+        for surface in (
+            cap_2.out,
+            cap_2.err,
+            html_step2.read_text(encoding="utf-8"),
+            csv_step2.read_bytes().decode("utf-8-sig"),
+        ):
+            assert "ana@empresa.example" not in surface
+
+        # XLSX also honors --id-col
+        left_xlsx = _write_minimal_xlsx(
+            tmp_path / "erp.xlsx",
+            sheets=[
+                (
+                    "Lancamentos",
+                    [
+                        ["id", "data", "valor"],
+                        ["X01", "02/06/2026", "1.250,00"],
+                    ],
+                )
+            ],
+        )
+        right_xlsx = _write_minimal_xlsx(
+            tmp_path / "banco.xlsx",
+            sheets=[
+                (
+                    "Extrato",
+                    [
+                        ["id", "data", "valor"],
+                        ["Y01", "02/06/2026", "1.250,00"],
+                    ],
+                )
+            ],
+        )
+        json_xlsx = tmp_path / "xlsx_id.json"
+        code_xlsx = main(
+            [
+                "run",
+                "--left",
+                str(left_xlsx),
+                "--right",
+                str(right_xlsx),
+                "--date-col",
+                "data",
+                "--amount-col",
+                "valor",
+                "--id-col",
+                "id",
+                "--date-format",
+                "br",
+                "--decimal-convention",
+                "br",
+                "--json-out",
+                str(json_xlsx),
+            ]
+        )
+        cap_xlsx = capsys.readouterr()
+        assert code_xlsx == EXIT_OK
+        assert cap_xlsx.err == ""
+        px = json.loads(json_xlsx.read_text(encoding="utf-8"))
+        assert px["confirmed"][0]["left_ids"] == ["X01"]
+        assert px["confirmed"][0]["right_ids"] == ["Y01"]
+
+    def test_external_id_col_redacts_pii_in_html_and_csv_and_neutralizes_formulas(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        cpf = "123.456.789-01"
+        email = "joao.silva@cliente.example"
+        pan = "4111222233334444"
+        formula_id = "=SUM(1,1)"
+
+        left_csv = _write_text(
+            tmp_path / "left_pii_ids.csv",
+            "id,date,amount\n"
+            f"{cpf},2026-06-01,100.00\n"
+            f"{email},2026-06-02,200.00\n"
+            f'"{formula_id}",2026-06-03,300.00\n',
+        )
+        right_csv = _write_text(
+            tmp_path / "right_pii_ids.csv",
+            "id,date,amount\n"
+            f"{pan},2026-06-01,100.00\n"
+            "B02,2026-06-02,200.00\n"
+            "B03,2026-06-03,300.00\n",
+        )
+        html_out = tmp_path / "pii_ids.html"
+        csv_out = tmp_path / "pii_ids.csv"
+
+        code = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--id-col",
+                "id",
+                "--html-out",
+                str(html_out),
+                "--csv-out",
+                str(csv_out),
+            ]
+        )
+        cap = capsys.readouterr()
+        assert code == EXIT_OK
+        assert cap.err == ""
+
+        html_raw = html_out.read_text(encoding="utf-8")
+        csv_raw = csv_out.read_bytes().decode("utf-8-sig")
+
+        for surface in (cap.out, cap.err, html_raw, csv_raw):
+            assert cpf not in surface
+            assert email not in surface
+            assert pan not in surface
+
+        assert "[CPF]" in html_raw
+        assert "[EMAIL]" in html_raw
+        assert "[NUMBER]" in html_raw
+        assert "B02" in html_raw
+        assert "[CPF]" in csv_raw
+        assert "[EMAIL]" in csv_raw
+        assert "[NUMBER]" in csv_raw
+        assert "'=SUM(1,1)" in csv_raw
+
+    def test_duplicate_external_id_col_rejected_strict_and_quarantined_permissive(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        dup_id = "DUP-12345678901"
+        left_csv = _write_text(
+            tmp_path / "dup_left.csv",
+            "id,date,amount\n"
+            f"{dup_id},2026-06-01,100.00\n"
+            f"{dup_id},2026-06-02,200.00\n",
+        )
+        right_csv = _write_text(
+            tmp_path / "dup_right.csv",
+            "id,date,amount\n"
+            "B01,2026-06-01,100.00\n",
+        )
+
+        # CSV strict mode -> exit 3 with structured DUPLICATE_RECORD_ID and no ID echo
+        code_strict = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--id-col",
+                "id",
+            ]
+        )
+        cap_strict = capsys.readouterr()
+        assert code_strict == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[DUPLICATE_RECORD_ID]" in cap_strict.err
+        assert "lado=left" in cap_strict.err
+        assert "linha=3" in cap_strict.err
+        assert "campo=id" in cap_strict.err
+        assert dup_id not in cap_strict.err
+
+        # CSV permissive mode -> exit 0, duplicate row quarantined deterministically
+        json_perm = tmp_path / "dup_perm.json"
+        code_perm = main(
+            [
+                "run",
+                "--left",
+                str(left_csv),
+                "--right",
+                str(right_csv),
+                "--id-col",
+                "id",
+                "--permissive",
+                "--json-out",
+                str(json_perm),
+            ]
+        )
+        cap_perm = capsys.readouterr()
+        assert code_perm == EXIT_OK
+        assert cap_perm.err == ""
+        payload_perm = json.loads(json_perm.read_text(encoding="utf-8"))
+        assert payload_perm["partial_result"] is True
+        assert payload_perm["metrics"]["confirmed_groups"] == 1
+        assert payload_perm["metrics"]["quarantined_total"] == 1
+        assert payload_perm["quarantined"][0]["error_code"] == "DUPLICATE_RECORD_ID"
+        assert payload_perm["quarantined"][0]["row_number"] == 3
+
+        # XLSX strict mode -> exit 3 with structured DUPLICATE_RECORD_ID
+        dup_xlsx = _write_minimal_xlsx(
+            tmp_path / "dup_left.xlsx",
+            sheets=[
+                (
+                    "Dados",
+                    [
+                        ["id", "date", "amount"],
+                        [dup_id, "2026-06-01", "100.00"],
+                        [dup_id, "2026-06-02", "200.00"],
+                    ],
+                )
+            ],
+        )
+        code_xlsx = main(
+            [
+                "run",
+                "--left",
+                str(dup_xlsx),
+                "--right",
+                str(right_csv),
+                "--id-col",
+                "id",
+            ]
+        )
+        cap_xlsx = capsys.readouterr()
+        assert code_xlsx == EXIT_INPUT_OR_SECURITY_ERROR
+        assert "[DUPLICATE_RECORD_ID]" in cap_xlsx.err
+        assert "lado=left" in cap_xlsx.err
+        assert "linha=3" in cap_xlsx.err
+        assert dup_id not in cap_xlsx.err
+
+
 def test_cli_and_io_v11_modules_use_only_python_stdlib() -> None:
-    """Enforce zero external runtime dependencies in CLI, HTML, CSV exporter, and config loader."""
+    """Enforce zero external runtime dependencies in CLI, HTML, CSV, XLSX, holidays, and config."""
     repo_root = Path(__file__).resolve().parents[1]
     targets = [
         repo_root / "src" / "lastro" / "__main__.py",
+        repo_root / "src" / "lastro" / "domain" / "holidays.py",
         repo_root / "src" / "lastro" / "io" / "config_loader.py",
         repo_root / "src" / "lastro" / "io" / "csv_exporter.py",
         repo_root / "src" / "lastro" / "io" / "html_exporter.py",
+        repo_root / "src" / "lastro" / "io" / "xlsx_loader.py",
         *sorted((repo_root / "src" / "lastro" / "cli").glob("*.py")),
     ]
     allowed_roots = set(sys.stdlib_module_names) | {"lastro"}

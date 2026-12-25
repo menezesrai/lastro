@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import codecs
+import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
 from lastro.domain.config import DateWindowPolicy
 from lastro.domain.errors import ConfigurationError, InputSecurityError
+from lastro.domain.holidays import SUPPORTED_HOLIDAY_PRESETS
 from lastro.domain.money import CurrencyCode, FeeRule
 from lastro.io.normalizer import normalize_description
 from lastro.security.limits import check_file_size
@@ -18,7 +21,7 @@ from lastro.security.paths import resolve_safe_path
 MAX_CONFIG_BYTES = 1_048_576  # 1 MiB
 
 _ALLOWED_TOP_SECTIONS: frozenset[str] = frozenset(
-    {"run", "window", "tolerance", "budgets", "fees", "left", "right", "output"}
+    {"run", "window", "tolerance", "matching", "budgets", "fees", "left", "right", "output"}
 )
 _ALLOWED_RUN_KEYS: frozenset[str] = frozenset(
     {
@@ -29,12 +32,14 @@ _ALLOWED_RUN_KEYS: frozenset[str] = frozenset(
         "no_ofx_fitid_key",
         "allow_naive_timestamps",
         "seed",
+        "decisions_file",
     }
 )
 _ALLOWED_WINDOW_KEYS: frozenset[str] = frozenset(
-    {"days_before", "days_after", "calendar_mode"}
+    {"days_before", "days_after", "calendar_mode", "holidays", "holidays_preset"}
 )
 _ALLOWED_TOLERANCE_KEYS: frozenset[str] = frozenset({"max_residual_minor", "tie_epsilon"})
+_ALLOWED_MATCHING_KEYS: frozenset[str] = frozenset({"description_weight"})
 _ALLOWED_BUDGET_KEYS: frozenset[str] = frozenset(
     {
         "max_component_size",
@@ -50,6 +55,7 @@ _ALLOWED_FEE_RULE_KEYS: frozenset[str] = frozenset(
 _ALLOWED_SIDE_KEYS: frozenset[str] = frozenset(
     {
         "format",
+        "sheet",
         "encoding",
         "delimiter",
         "skip_rows",
@@ -64,6 +70,8 @@ _ALLOWED_SIDE_KEYS: frozenset[str] = frozenset(
         "currency_col",
         "strong_key_col",
         "counterparty_col",
+        "id_col",
+        "record_id_col",
         "ignore_description_patterns",
     }
 )
@@ -77,7 +85,8 @@ _ALLOWED_ROUNDING_MODES: frozenset[str] = frozenset(
     {"half_up", "half_even", "floor", "ceiling"}
 )
 _ALLOWED_FEE_ORDERS: frozenset[str] = frozenset({"before_sum", "after_sum"})
-_ALLOWED_SIDE_FORMATS: frozenset[str] = frozenset({"auto", "csv", "ofx"})
+_ALLOWED_SIDE_FORMATS: frozenset[str] = frozenset({"auto", "csv", "ofx", "xlsx"})
+_ISO_DATE_STR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ALLOWED_DATE_FORMATS: frozenset[str] = frozenset({"auto", "iso", "br", "us"})
 _ALLOWED_DECIMAL_CONVENTIONS: frozenset[str] = frozenset({"auto", "br", "us", "iso"})
 _ALLOWED_INPUT_DELIMITERS: frozenset[str] = frozenset({",", ";", "\t", "|"})
@@ -89,6 +98,7 @@ class SideFileConfig:
     """Structured per-side ingestion overrides loaded from `[left]` or `[right]`."""
 
     format: str | None = None
+    sheet: str | None = None
     encoding: str | None = None
     delimiter: str | None = None
     skip_rows: int | None = None
@@ -103,6 +113,7 @@ class SideFileConfig:
     currency_col: str | None = None
     strong_key_col: str | None = None
     counterparty_col: str | None = None
+    id_col: str | None = None
     ignore_description_patterns: tuple[str, ...] | None = None
 
 
@@ -118,15 +129,21 @@ class RunFileConfig:
     no_ofx_fitid_key: bool | None = None
     allow_naive_timestamps: bool | None = None
     seed: int | None = None
+    decisions_file: str | None = None
 
     # [window]
     days_before: int | None = None
     days_after: int | None = None
     calendar_mode: str | None = None
+    holidays: tuple[date, ...] | None = None
+    holidays_preset: str | None = None
 
     # [tolerance]
     max_residual_minor: int | None = None
     tie_epsilon: int | None = None
+
+    # [matching]
+    description_weight: int | None = None
 
     # [budgets]
     max_component_size: int | None = None
@@ -378,6 +395,11 @@ def _parse_side_section(
         if "format" in table
         else None
     )
+    sheet = (
+        _require_toml_str(table["sheet"], field=f"{section}.sheet")
+        if "sheet" in table
+        else None
+    )
     encoding = (
         _validate_encoding_text(
             _require_toml_str(table["encoding"], field=f"{section}.encoding"),
@@ -461,6 +483,23 @@ def _parse_side_section(
         if "counterparty_col" in table
         else None
     )
+    raw_id_col = (
+        _require_toml_str(table["id_col"], field=f"{section}.id_col")
+        if "id_col" in table
+        else None
+    )
+    raw_record_id_col = (
+        _require_toml_str(table["record_id_col"], field=f"{section}.record_id_col")
+        if "record_id_col" in table
+        else None
+    )
+    if raw_id_col is not None and raw_record_id_col is not None:
+        raise ConfigurationError(
+            "Cannot configure id_col together with record_id_col",
+            code="INVALID_COLUMN_MAPPING",
+            safe_context={"section": section},
+        )
+    id_col = raw_id_col if raw_id_col is not None else raw_record_id_col
 
     if amount_col is not None and (credit_col is not None or debit_col is not None):
         raise ConfigurationError(
@@ -503,6 +542,7 @@ def _parse_side_section(
 
     return SideFileConfig(
         format=side_format,
+        sheet=sheet,
         encoding=encoding,
         delimiter=delimiter,
         skip_rows=skip_rows,
@@ -517,6 +557,7 @@ def _parse_side_section(
         currency_col=currency_col,
         strong_key_col=strong_key_col,
         counterparty_col=counterparty_col,
+        id_col=id_col,
         ignore_description_patterns=ignore_patterns,
     )
 
@@ -606,6 +647,7 @@ def load_run_config(
     no_ofx_fitid_key: bool | None = None
     allow_naive_timestamps: bool | None = None
     seed: int | None = None
+    decisions_file: str | None = None
     if run_tbl is not None:
         _check_allowed_keys(run_tbl, _ALLOWED_RUN_KEYS, section="run")
         if "engine" in run_tbl:
@@ -639,12 +681,18 @@ def load_run_config(
             )
         if "seed" in run_tbl:
             seed = _require_toml_int(run_tbl["seed"], field="run.seed")
+        if "decisions_file" in run_tbl:
+            decisions_file = _require_toml_str(
+                run_tbl["decisions_file"], field="run.decisions_file"
+            ).strip()
 
     # [window]
     win_tbl = _require_table(raw_parsed, "window")
     days_before: int | None = None
     days_after: int | None = None
     calendar_mode: str | None = None
+    holidays: tuple[date, ...] | None = None
+    holidays_preset: str | None = None
     if win_tbl is not None:
         _check_allowed_keys(win_tbl, _ALLOWED_WINDOW_KEYS, section="window")
         if "days_before" in win_tbl:
@@ -661,6 +709,42 @@ def load_run_config(
                 field="window.calendar_mode",
                 choices=_ALLOWED_CALENDAR_MODES,
             )
+        if "holidays" in win_tbl:
+            raw_holidays = win_tbl["holidays"]
+            if not isinstance(raw_holidays, list):
+                raise ConfigurationError(
+                    "window.holidays must be a list of ISO YYYY-MM-DD strings",
+                    code="INVALID_CONFIG_VALUE",
+                    safe_context={"field": "window.holidays"},
+                )
+            parsed_holidays: set[date] = set()
+            for item in raw_holidays:
+                if not isinstance(item, str) or _ISO_DATE_STR_RE.match(item) is None:
+                    raise ConfigurationError(
+                        "Each entry in window.holidays must be an ISO YYYY-MM-DD string",
+                        code="INVALID_CONFIG_VALUE",
+                        safe_context={"field": "window.holidays"},
+                    )
+                try:
+                    parsed_holidays.add(date.fromisoformat(item))
+                except ValueError as exc:
+                    raise ConfigurationError(
+                        "Invalid calendar date in window.holidays",
+                        code="INVALID_CONFIG_VALUE",
+                        safe_context={"field": "window.holidays"},
+                    ) from exc
+            holidays = tuple(sorted(parsed_holidays))
+        if "holidays_preset" in win_tbl:
+            raw_preset = _require_toml_str(
+                win_tbl["holidays_preset"], field="window.holidays_preset"
+            )
+            if raw_preset not in SUPPORTED_HOLIDAY_PRESETS:
+                raise ConfigurationError(
+                    "Unsupported holidays_preset in window configuration",
+                    code="INVALID_HOLIDAYS_PRESET",
+                    safe_context={"field": "window.holidays_preset"},
+                )
+            holidays_preset = raw_preset
 
     # [tolerance]
     tol_tbl = _require_table(raw_parsed, "tolerance")
@@ -675,6 +759,18 @@ def load_run_config(
         if "tie_epsilon" in tol_tbl:
             tie_epsilon = _require_toml_int(
                 tol_tbl["tie_epsilon"], field="tolerance.tie_epsilon", minimum=0
+            )
+
+    # [matching]
+    match_tbl = _require_table(raw_parsed, "matching")
+    description_weight: int | None = None
+    if match_tbl is not None:
+        _check_allowed_keys(match_tbl, _ALLOWED_MATCHING_KEYS, section="matching")
+        if "description_weight" in match_tbl:
+            description_weight = _require_toml_int(
+                match_tbl["description_weight"],
+                field="matching.description_weight",
+                minimum=0,
             )
 
     # [budgets]
@@ -766,11 +862,15 @@ def load_run_config(
         no_ofx_fitid_key=no_ofx_fitid_key,
         allow_naive_timestamps=allow_naive_timestamps,
         seed=seed,
+        decisions_file=decisions_file,
         days_before=days_before,
         days_after=days_after,
         calendar_mode=calendar_mode,
+        holidays=holidays,
+        holidays_preset=holidays_preset,
         max_residual_minor=max_residual_minor,
         tie_epsilon=tie_epsilon,
+        description_weight=description_weight,
         max_component_size=max_component_size,
         max_group_size=max_group_size,
         max_search_nodes=max_search_nodes,

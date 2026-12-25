@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -171,6 +172,122 @@ csv_delimiter = ","
         cfg = load_run_config(cfg_path, base_dir=tmp_path)
         assert cfg == RunFileConfig()
 
+    def test_loads_xlsx_format_sheet_and_window_holidays(self, tmp_path: Path) -> None:
+        cfg_path = _write_toml(
+            tmp_path / "v12.toml",
+            """
+[window]
+days_before = 0
+days_after = 2
+calendar_mode = "business"
+holidays_preset = "br_national"
+holidays = ["2026-07-09", "2026-01-25", "2026-07-09"]
+
+[left]
+format = "xlsx"
+sheet = "Lançamentos"
+date_col = "Data"
+amount_col = "Valor"
+
+[right]
+format = "ofx"
+""",
+        )
+        cfg = load_run_config(cfg_path, base_dir=tmp_path)
+        assert cfg.holidays_preset == "br_national"
+        assert cfg.holidays == (date(2026, 1, 25), date(2026, 7, 9))
+        assert cfg.left.format == "xlsx"
+        assert cfg.left.sheet == "Lançamentos"
+        assert cfg.right.format == "ofx"
+        assert cfg.right.sheet is None
+
+    def test_loads_matching_description_weight_and_run_decisions_file(
+        self, tmp_path: Path
+    ) -> None:
+        cfg_path = _write_toml(
+            tmp_path / "r2.toml",
+            """
+[run]
+decisions_file = "decisions.json"
+
+[matching]
+description_weight = 500
+""",
+        )
+        cfg = load_run_config(cfg_path, base_dir=tmp_path)
+        assert cfg.decisions_file == "decisions.json"
+        assert cfg.description_weight == 500
+
+    def test_loads_id_col_and_record_id_col_with_strict_validation(
+        self, tmp_path: Path
+    ) -> None:
+        cfg_path = _write_toml(
+            tmp_path / "id_cols.toml",
+            """
+[left]
+id_col = "id_erp"
+
+[right]
+record_id_col = "id_banco"
+""",
+        )
+        cfg = load_run_config(cfg_path, base_dir=tmp_path)
+        assert cfg.left.id_col == "id_erp"
+        assert cfg.right.id_col == "id_banco"
+
+        both_path = _write_toml(
+            tmp_path / "both_id_cols.toml",
+            """
+[left]
+id_col = "id"
+record_id_col = "codigo"
+""",
+        )
+        with pytest.raises(ConfigurationError) as both_exc:
+            load_run_config(both_path, base_dir=tmp_path)
+        assert both_exc.value.code == "INVALID_COLUMN_MAPPING"
+
+        for idx, bad_content in enumerate(
+            (
+                '[left]\nid_col = ""\n',
+                '[left]\nid_col = "   "\n',
+                "[left]\nid_col = 123\n",
+                "[left]\nid_col = true\n",
+                '[right]\nrecord_id_col = ""\n',
+                '[right]\nrecord_id_col = "  "\n',
+                "[right]\nrecord_id_col = 456\n",
+                "[right]\nrecord_id_col = false\n",
+            )
+        ):
+            bad_path = _write_toml(tmp_path / f"bad_id_{idx}.toml", bad_content)
+            with pytest.raises(ConfigurationError) as bad_exc:
+                load_run_config(bad_path, base_dir=tmp_path)
+            assert bad_exc.value.code == "INVALID_CONFIG_VALUE"
+
+    def test_rejects_invalid_holidays_preset_and_invalid_holiday_dates(
+        self, tmp_path: Path
+    ) -> None:
+        bad_preset = _write_toml(
+            tmp_path / "bad_preset.toml",
+            '[window]\nholidays_preset = "us_federal"\n',
+        )
+        with pytest.raises(ConfigurationError) as exc_preset:
+            load_run_config(bad_preset, base_dir=tmp_path)
+        assert exc_preset.value.code == "INVALID_HOLIDAYS_PRESET"
+
+        for idx, content in enumerate(
+            (
+                '[window]\nholidays = "2026-01-25"\n',
+                '[window]\nholidays = ["25/01/2026"]\n',
+                '[window]\nholidays = ["2026-02-30"]\n',
+                "[window]\nholidays = [2026-01-25]\n",
+            )
+        ):
+            bad_h = _write_toml(tmp_path / f"bad_h_{idx}.toml", content)
+            with pytest.raises(ConfigurationError) as exc_h:
+                load_run_config(bad_h, base_dir=tmp_path)
+            assert exc_h.value.code == "INVALID_CONFIG_VALUE"
+
 
 class TestConfigLoaderValidationAndSecurity:
     @pytest.mark.parametrize(
@@ -180,6 +297,7 @@ class TestConfigLoaderValidationAndSecurity:
             '[run]\nengin = "global"\n',
             "[window]\ndays_befor = 2\n",
             "[tolerance]\nmax_residual = 5\n",
+            "[matching]\nweight = 500\n",
             "[budgets]\nmax_nodes = 100\n",
             '[fees]\nround = "half_up"\n',
             '[[fees.rules]]\nname = "mdr"\nrate_bps = 100\nextra = 1\n',
@@ -202,6 +320,9 @@ class TestConfigLoaderValidationAndSecurity:
             "[window]\ndays_after = false\n",
             "[tolerance]\nmax_residual_minor = 1.0\n",
             "[tolerance]\ntie_epsilon = true\n",
+            "[matching]\ndescription_weight = -1\n",
+            "[matching]\ndescription_weight = true\n",
+            "[matching]\ndescription_weight = 1.5\n",
             "[budgets]\nmax_component_size = 10.5\n",
             "[budgets]\nmax_group_size = true\n",
             "[budgets]\nmax_search_nodes = 100.0\n",

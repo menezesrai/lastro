@@ -10,8 +10,14 @@ from lastro.domain.config import ReconciliationConfig
 from lastro.domain.decisions import AmountExplanation, CandidateHypothesis, MatchCardinality
 from lastro.domain.invariants import _compute_side_fee, _expected_fee_values_for_rule
 from lastro.domain.records import CanonicalRecord, Side
-from lastro.engine.exact import _day, _in_window, _partition
-from lastro.engine.pairwise import DEFAULT_COST_POLICY, PairwiseCostPolicy, compute_pair_cost
+from lastro.engine.exact import _partition
+from lastro.engine.pairwise import (
+    _DESCRIPTION_MISMATCH_SCALE,
+    DEFAULT_COST_POLICY,
+    PairwiseCostPolicy,
+    _record_tokens,
+    description_mismatch_score,
+)
 from lastro.ports.matching import BlockingComponent
 from lastro.security.limits import SearchBudgetTracker
 
@@ -52,18 +58,40 @@ def _propose(
         cardinality = MatchCardinality.MANY_TO_ONE
     lhs = sum(r.money.amount_minor for r in left)
     rhs = sum(r.money.amount_minor for r in right)
-    anchor_day = _day(anchor, config.window)
-    # Use the worst part once. With neutral text this is the largest delay.
-    days = max(abs(_day(part, config.window) - anchor_day) for part in parts)
-    distance_cost = max(
-        compute_pair_cost(anchor, part, residual_minor=0, window=config.window, policy=policy)
-        for part in parts
+    # Use the worst date delay once, and average integer textual mismatch per item when enabled.
+    days = max(
+        abs(config.window.day_distance(anchor.booking_date, part.booking_date)) for part in parts
     )
+    date_cost = days * policy.date_day_weight
+    desc_cost = 0
+    has_tokens = False
+    if policy.description_mismatch_weight > 0:
+        anchor_tokens = _record_tokens(anchor)
+        part_tokens = tuple(_record_tokens(part) for part in parts)
+        has_tokens = bool(anchor_tokens) or any(bool(tokens) for tokens in part_tokens)
+        desc_cost = (
+            sum(
+                (
+                    description_mismatch_score(tokens, anchor_tokens)
+                    * policy.description_mismatch_weight
+                )
+                // _DESCRIPTION_MISMATCH_SCALE
+                for tokens in part_tokens
+            )
+            // len(parts)
+        )
+    evidence: tuple[str, ...] = (
+        "same_sign",
+        "booking_date_in_window",
+        f"max_day_distance={days}",
+    )
+    if policy.description_mismatch_weight > 0 and has_tokens:
+        evidence = (*evidence, "description_scored")
     for name, fee in _fees(left, right, config, budget):
         residual = lhs - rhs - fee
         if abs(residual) > config.tolerance.max_residual_minor:
             continue
-        cost = abs(residual) * policy.residual_weight + distance_cost
+        cost = abs(residual) * policy.residual_weight + date_cost + desc_cost
         if name is not None:
             cost += policy.fee_rule_penalty
         yield CandidateHypothesis(
@@ -75,7 +103,7 @@ def _propose(
             explanation=AmountExplanation(
                 anchor.money.currency, lhs, rhs, fee, residual_minor=residual, fee_rule_name=name
             ),
-            evidence=("same_sign", "booking_date_in_window", f"max_day_distance={days}"),
+            evidence=evidence,
         )
 
 
@@ -191,7 +219,7 @@ class BatchCandidateGenerator:
                     if not config.fee_rules and abs(part.money.amount_minor) > limit:
                         continue
                     left, right = (anchor, part) if anchor.side is Side.LEFT else (part, anchor)
-                    if _in_window(left, right, config.window):
+                    if config.window.in_window(left.booking_date, right.booking_date):
                         pool.append(part)
                 pool.sort(key=lambda r: (abs(r.money.amount_minor), r.record_id))
                 for subset in _subsets(anchor, pool, config, budget):

@@ -11,7 +11,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 
 from lastro.domain._validation import require_non_empty_str, require_strict_int
-from lastro.domain.config import CalendarMode, DateWindowPolicy, ReconciliationConfig
+from lastro.domain.config import DateWindowPolicy, ReconciliationConfig
 from lastro.domain.decisions import (
     AmountExplanation,
     CandidateHypothesis,
@@ -125,16 +125,12 @@ DEFAULT_COST_POLICY = PairwiseCostPolicy()
 
 
 def _day(rec: CanonicalRecord, window: DateWindowPolicy) -> int:
-    """Map booking_date to an integer day index (Mon-Fri without holidays in BUSINESS_DAYS)."""
-    day = rec.booking_date.toordinal()
-    if window.calendar_mode is CalendarMode.CALENDAR_DAYS:
-        return day
-    weeks, weekday = divmod(day, 7)
-    return weeks * 5 + min(weekday, 5)
+    """Map booking_date to a monotonic integer day index honoring calendar mode and holidays."""
+    return window.day_ordinal(rec.booking_date)
 
 
 def _day_delta(left: CanonicalRecord, right: CanonicalRecord, window: DateWindowPolicy) -> int:
-    return _day(right, window) - _day(left, window)
+    return window.day_distance(left.booking_date, right.booking_date)
 
 
 def _sign(amount_minor: int) -> int:
@@ -155,10 +151,19 @@ def _description_tokens(text: str) -> frozenset[str]:
     return frozenset(_TOKEN_RE.findall(folded.casefold()))
 
 
-def _description_mismatch_score(left_desc: str, right_desc: str) -> int:
+def _record_tokens(record: CanonicalRecord) -> frozenset[str]:
+    """Extract normalized alphanumeric tokens from description and optional counterparty."""
+    tokens = _description_tokens(record.description_normalized)
+    if record.counterparty:
+        tokens = tokens | _description_tokens(record.counterparty)
+    return tokens
+
+
+def description_mismatch_score(
+    left_tokens: frozenset[str],
+    right_tokens: frozenset[str],
+) -> int:
     """Return integer token dissimilarity in 0..1000 using exact integer Jaccard distance."""
-    left_tokens = _description_tokens(left_desc)
-    right_tokens = _description_tokens(right_desc)
     if not left_tokens and not right_tokens:
         return 0
     if not left_tokens or not right_tokens:
@@ -168,10 +173,14 @@ def _description_mismatch_score(left_desc: str, right_desc: str) -> int:
     return _DESCRIPTION_MISMATCH_SCALE - (_DESCRIPTION_MISMATCH_SCALE * inter_size) // union_size
 
 
-def _description_mismatch_cost(left_desc: str, right_desc: str, weight: int) -> int:
+def _description_mismatch_cost(
+    left: CanonicalRecord,
+    right: CanonicalRecord,
+    weight: int,
+) -> int:
     if weight == 0:
         return 0
-    score = _description_mismatch_score(left_desc, right_desc)
+    score = description_mismatch_score(_record_tokens(left), _record_tokens(right))
     return (score * weight) // _DESCRIPTION_MISMATCH_SCALE
 
 
@@ -259,8 +268,8 @@ def compute_pair_cost(
     date_cost = day_distance * policy.date_day_weight
     fee_cost = policy.fee_rule_penalty if fee_rule_name is not None else 0
     desc_cost = _description_mismatch_cost(
-        left.description_normalized,
-        right.description_normalized,
+        left,
+        right,
         policy.description_mismatch_weight,
     )
     return residual_cost + date_cost + fee_cost + desc_cost
@@ -361,8 +370,8 @@ def _generate_with_frozen_keys(
                 0
                 if is_authoritative
                 else _description_mismatch_cost(
-                    left.description_normalized,
-                    right.description_normalized,
+                    left,
+                    right,
                     policy.description_mismatch_weight,
                 )
             )
@@ -592,5 +601,6 @@ __all__ = [
     "PairwiseCandidateGenerator",
     "PairwiseCostPolicy",
     "compute_pair_cost",
+    "description_mismatch_score",
     "generate_pairwise_candidates",
 ]

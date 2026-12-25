@@ -1,4 +1,4 @@
-"""Official stdlib command-line interface for Lastro (`lastro run` and `lastro bench`)."""
+"""Official stdlib CLI for Lastro (`lastro run`, `lastro init`, and `lastro bench`)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import sys
 import time
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from typing import NoReturn
 
@@ -39,19 +40,23 @@ from lastro.domain.errors import (
     ResourceLimitError,
 )
 from lastro.domain.money import CurrencyCode, FeeCalculationOrder, FeeRule, RoundingMode
+from lastro.domain.overrides import ManualDecisions
 from lastro.domain.records import CanonicalRecord, Side
 from lastro.engine.exact import exact_pipeline
 from lastro.engine.global_pipeline import global_pipeline
+from lastro.engine.pairwise import PairwiseCostPolicy
 from lastro.engine.pipeline import ReconciliationPipeline
 from lastro.io.config_loader import RunFileConfig, SideFileConfig, load_run_config
 from lastro.io.csv_exporter import CsvExportOptions, CsvResultExporter
 from lastro.io.csv_loader import CsvColumnMapping, CsvLoadOptions, CsvRecordLoader
+from lastro.io.decisions_loader import load_manual_decisions
 from lastro.io.html_exporter import HtmlExportOptions, HtmlResultExporter
 from lastro.io.json_exporter import JsonResultExporter
 from lastro.io.normalizer import DateFormatMode, DecimalConvention
 from lastro.io.ofx_loader import OfxLoadOptions, OfxRecordLoader
+from lastro.io.xlsx_loader import XlsxLoadOptions, XlsxRecordLoader
 from lastro.ports.ingestion import LoadOutput
-from lastro.security.paths import resolve_safe_path
+from lastro.security.paths import atomic_write_bytes, resolve_safe_path
 from lastro.security.redaction import redact_text
 
 EXIT_OK = 0
@@ -60,6 +65,7 @@ EXIT_INPUT_OR_SECURITY_ERROR = 3
 EXIT_INVARIANT_ERROR = 4
 
 _FLAG_TOKEN_RE = re.compile(r"--[a-z][a-z0-9-]*")
+_ISO_HOLIDAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 class _SafeArgumentParser(argparse.ArgumentParser):
@@ -189,12 +195,78 @@ def _parse_fee_rule(spec: str) -> FeeRule:
         ) from exc
 
 
+def _parse_holiday_date(raw: str) -> date:
+    cleaned = raw.strip()
+    if _ISO_HOLIDAY_RE.match(cleaned) is None:
+        raise ConfigurationError(
+            "Invalid holiday date in --holiday; expected ISO YYYY-MM-DD",
+            code="INVALID_HOLIDAY_DATE",
+            safe_context={"field": "holiday"},
+        )
+    try:
+        return date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise ConfigurationError(
+            "Invalid calendar date in --holiday; expected ISO YYYY-MM-DD",
+            code="INVALID_HOLIDAY_DATE",
+            safe_context={"field": "holiday"},
+        ) from exc
+
+
 def _resolve_input_format(path: Path, requested: str) -> str:
-    if requested in {"csv", "ofx"}:
+    if requested in {"csv", "ofx", "xlsx"}:
         return requested
-    if path.suffix.lower() in {".ofx", ".qfx"}:
+    suffix = path.suffix.lower()
+    if suffix in {".ofx", ".qfx"}:
         return "ofx"
+    if suffix == ".xlsx":
+        return "xlsx"
     return "csv"
+
+
+def _load_side_xlsx(
+    *,
+    path: Path,
+    side: Side,
+    config: ReconciliationConfig,
+    columns: CsvColumnMapping,
+    desc_is_implicit: bool,
+    sheet_name: str | None,
+    default_currency: CurrencyCode,
+    decimal_convention: DecimalConvention,
+    date_format: DateFormatMode,
+    allow_naive_timestamps: bool,
+    timezone_name: str,
+    skip_rows: int,
+    strict: bool,
+    base_dir: Path | None,
+    ignore_description_patterns: tuple[str, ...] = (),
+) -> LoadOutput:
+    options = XlsxLoadOptions(
+        mapping=columns,
+        sheet_name=sheet_name,
+        default_currency=default_currency,
+        decimal_convention=decimal_convention,
+        date_format=date_format,
+        timezone_name=timezone_name,
+        allow_naive_timestamps=allow_naive_timestamps,
+        skip_rows=skip_rows,
+        ignore_description_patterns=ignore_description_patterns,
+        strict=strict,
+        base_dir=base_dir,
+    )
+    try:
+        return XlsxRecordLoader(options).load(path, side=side, config=config)
+    except InputSecurityError as exc:
+        if (
+            desc_is_implicit
+            and exc.code == "MISSING_REQUIRED_COLUMNS"
+            and exc.safe_context.get("missing_roles") == "description"
+        ):
+            fallback_columns = replace(columns, description=None)
+            fallback_options = replace(options, mapping=fallback_columns)
+            return XlsxRecordLoader(fallback_options).load(path, side=side, config=config)
+        raise
 
 
 def _load_side_ofx(
@@ -266,11 +338,22 @@ def _load_side_csv(
         raise
 
 
-def _select_pipeline(engine_name: str) -> ReconciliationPipeline:
+def _select_pipeline(
+    engine_name: str,
+    *,
+    description_weight: int = 0,
+) -> ReconciliationPipeline:
+    policy = PairwiseCostPolicy(description_mismatch_weight=description_weight)
     if engine_name == "exact":
+        if description_weight > 0:
+            raise ConfigurationError(
+                "description_weight requer o motor 'global'",
+                code="UNSUPPORTED_ENGINE_OPTION",
+                safe_context={"field": "description_weight"},
+            )
         return exact_pipeline()
     if engine_name == "global":
-        return global_pipeline()
+        return global_pipeline(policy=policy)
     raise ConfigurationError(
         "Unknown reconciliation engine requested",
         code="INVALID_ENGINE",
@@ -640,10 +723,31 @@ def _handle_run(args: argparse.Namespace) -> int:
     days_before = _resolve_int(args, "days_before", toml_cfg.days_before, 1)
     days_after = _resolve_int(args, "days_after", toml_cfg.days_after, 3)
     calendar_mode = _resolve_str(args, "calendar_mode", toml_cfg.calendar_mode, "calendar")
+
+    cli_holidays_preset: object = getattr(args, "holidays_preset", None)
+    if isinstance(cli_holidays_preset, str):
+        holidays_preset: str | None = (
+            None if cli_holidays_preset == "none" else cli_holidays_preset
+        )
+    else:
+        holidays_preset = toml_cfg.holidays_preset
+
+    cli_holidays: object = getattr(args, "holiday", None)
+    if isinstance(cli_holidays, list):
+        holidays: tuple[date, ...] = tuple(
+            sorted({_parse_holiday_date(str(raw)) for raw in cli_holidays})
+        )
+    elif toml_cfg.holidays is not None:
+        holidays = toml_cfg.holidays
+    else:
+        holidays = ()
     max_residual_minor = _resolve_int(
         args, "max_residual_minor", toml_cfg.max_residual_minor, 0
     )
     tie_epsilon = _resolve_int(args, "tie_epsilon", toml_cfg.tie_epsilon, 0)
+    description_weight = _resolve_int(
+        args, "description_weight", toml_cfg.description_weight, 0
+    )
     max_group_size = _resolve_int(args, "max_group_size", toml_cfg.max_group_size, 6)
     max_component_size = _resolve_int(
         args, "max_component_size", toml_cfg.max_component_size, 128
@@ -684,6 +788,8 @@ def _handle_run(args: argparse.Namespace) -> int:
             days_after=days_after,
             calendar_mode=_CALENDAR_MODE_MAP[calendar_mode],
             timezone_name=timezone_name,
+            holidays=holidays,
+            holidays_preset=holidays_preset,
         ),
         tolerance=TolerancePolicy(
             max_residual_minor=max_residual_minor,
@@ -735,6 +841,9 @@ def _handle_run(args: argparse.Namespace) -> int:
         value_date=_resolve_side_opt_str(
             args, "left_value_date_col", "value_date_col", toml_cfg.left.value_date_col
         ),
+        record_id=_resolve_side_opt_str(
+            args, "left_id_col", "id_col", toml_cfg.left.id_col
+        ),
     )
     right_columns = CsvColumnMapping(
         booking_date=_resolve_side_str(
@@ -755,6 +864,9 @@ def _handle_run(args: argparse.Namespace) -> int:
         ),
         value_date=_resolve_side_opt_str(
             args, "right_value_date_col", "value_date_col", toml_cfg.right.value_date_col
+        ),
+        record_id=_resolve_side_opt_str(
+            args, "right_id_col", "id_col", toml_cfg.right.id_col
         ),
     )
 
@@ -827,6 +939,8 @@ def _handle_run(args: argparse.Namespace) -> int:
     right_format_req = _resolve_str(args, "right_format", toml_cfg.right.format, "auto")
     left_format = _resolve_input_format(args.left, left_format_req)
     right_format = _resolve_input_format(args.right, right_format_req)
+    left_sheet = _resolve_side_opt_str(args, "left_sheet", "sheet", toml_cfg.left.sheet)
+    right_sheet = _resolve_side_opt_str(args, "right_sheet", "sheet", toml_cfg.right.sheet)
 
     left_ignore_patterns = _resolve_side_ignore_patterns(
         args,
@@ -851,6 +965,24 @@ def _handle_run(args: argparse.Namespace) -> int:
             strict=strict_mode,
             use_fitid_as_strong_key=use_fitid_as_strong_key,
             base_dir=args.base_dir,
+        )
+    elif left_format == "xlsx":
+        left_load = _load_side_xlsx(
+            path=args.left,
+            side=Side.LEFT,
+            config=config,
+            columns=left_columns,
+            desc_is_implicit=not left_desc_explicit,
+            sheet_name=left_sheet,
+            default_currency=currency,
+            decimal_convention=left_dec,
+            date_format=left_date_fmt,
+            allow_naive_timestamps=allow_naive_timestamps,
+            timezone_name=timezone_name,
+            skip_rows=left_skip_rows,
+            strict=strict_mode,
+            base_dir=args.base_dir,
+            ignore_description_patterns=left_ignore_patterns,
         )
     else:
         left_load = _load_side_csv(
@@ -883,6 +1015,24 @@ def _handle_run(args: argparse.Namespace) -> int:
             use_fitid_as_strong_key=use_fitid_as_strong_key,
             base_dir=args.base_dir,
         )
+    elif right_format == "xlsx":
+        right_load = _load_side_xlsx(
+            path=args.right,
+            side=Side.RIGHT,
+            config=config,
+            columns=right_columns,
+            desc_is_implicit=not right_desc_explicit,
+            sheet_name=right_sheet,
+            default_currency=currency,
+            decimal_convention=right_dec,
+            date_format=right_date_fmt,
+            allow_naive_timestamps=allow_naive_timestamps,
+            timezone_name=timezone_name,
+            skip_rows=right_skip_rows,
+            strict=strict_mode,
+            base_dir=args.base_dir,
+            ignore_description_patterns=right_ignore_patterns,
+        )
     else:
         right_load = _load_side_csv(
             path=args.right,
@@ -903,7 +1053,26 @@ def _handle_run(args: argparse.Namespace) -> int:
             ignore_description_patterns=right_ignore_patterns,
         )
 
-    pipeline = _select_pipeline(engine_name)
+    decisions_path: Path | None = None
+    if args.decisions is not None:
+        decisions_path = args.decisions
+    elif toml_cfg.decisions_file is not None:
+        raw_dec_path = Path(toml_cfg.decisions_file)
+        if not raw_dec_path.is_absolute() and config_path is not None:
+            decisions_path = config_path.parent / raw_dec_path
+        else:
+            decisions_path = raw_dec_path
+
+    pipeline = _select_pipeline(engine_name, description_weight=description_weight)
+    manual_decisions: ManualDecisions | None = (
+        load_manual_decisions(
+            decisions_path,
+            base_dir=args.base_dir,
+            allow_symlinks=False,
+        )
+        if decisions_path is not None
+        else None
+    )
     quarantined = (*left_load.quarantined, *right_load.quarantined)
     result = pipeline.run(
         left_load.records,
@@ -912,6 +1081,7 @@ def _handle_run(args: argparse.Namespace) -> int:
         quarantined=quarantined,
         left_source_sha256=left_load.source_sha256,
         right_source_sha256=right_load.source_sha256,
+        manual_decisions=manual_decisions,
     )
 
     trusted_ids_list: list[str] = []
@@ -921,11 +1091,12 @@ def _handle_run(args: argparse.Namespace) -> int:
         trusted_ids_list.extend(rec.record_id for rec in right_load.records)
     trusted_record_ids = frozenset(trusted_ids_list)
     all_records = (*left_load.records, *right_load.records)
-    input_paths: tuple[Path, ...] = (
-        (args.left, args.right, config_path)
-        if config_path is not None
-        else (args.left, args.right)
-    )
+    input_paths_list: list[Path] = [args.left, args.right]
+    if config_path is not None:
+        input_paths_list.append(config_path)
+    if decisions_path is not None:
+        input_paths_list.append(decisions_path)
+    input_paths: tuple[Path, ...] = tuple(input_paths_list)
     written_json, written_html, written_csv = _export_artifacts(
         result,
         input_paths=input_paths,
@@ -960,6 +1131,11 @@ def _handle_run(args: argparse.Namespace) -> int:
             f"  linhas ignoradas (filtro): {total_ignored} "
             f"(E={left_load.ignored_rows}, D={right_load.ignored_rows})"
         )
+    if manual_decisions is not None and not manual_decisions.is_empty:
+        lines.append(
+            f"  overrides manuais: {len(manual_decisions.confirms)} confirmados, "
+            f"{len(manual_decisions.acknowledgements)} reconhecidos"
+        )
     if metrics.quarantined_total > 0:
         lines.append(
             f"AVISO: resultado parcial — {metrics.quarantined_total} linha(s) em quarentena."
@@ -969,7 +1145,7 @@ def _handle_run(args: argparse.Namespace) -> int:
     if written_html is not None:
         lines.append("  html_output : written")
     if written_csv is not None:
-        lines.append("  csv_output: written")
+        lines.append("  csv_output  : written")
 
     sys.stdout.write("\n".join(lines) + "\n")
     return EXIT_OK
@@ -1193,9 +1369,290 @@ _ALLOWED_CANONICAL_ROLES: frozenset[str] = frozenset(
 
 _CLI_EXAMPLES = (
     "Exemplos:\n"
-    "  lastro run --left erp.csv --right extrato.ofx --fee-rule mdr:279 --html-out relatorio.html\n"
+    "  lastro init --preset bradesco --out lastro.toml\n"
+    "  lastro run --left erp.xlsx --right extrato.ofx --fee-rule mdr:279 "
+    "--html-out relatorio.html\n"
     "  lastro bench --seed 0 --html-out demo.html"
 )
+
+_INIT_PRESETS: dict[str, str] = {
+    "default": (
+        "# Configuração de execução do Lastro (preset: default)\n"
+        "# Ajuste colunas, janela de datas e taxas conforme seu ERP e extrato.\n"
+        "\n"
+        "[run]\n"
+        'engine = "global"\n'
+        'currency = "BRL"\n'
+        'timezone = "America/Sao_Paulo"\n'
+        "permissive = false\n"
+        '# decisions_file = "decisions.json"\n'
+        "\n"
+        "[window]\n"
+        "# Janela de conciliação em dias úteis considerando feriados bancários BR (FEBRABAN)\n"
+        "days_before = 1\n"
+        "days_after = 3\n"
+        'calendar_mode = "business"\n'
+        'holidays_preset = "br_national"\n'
+        "# Para feriados municipais/estaduais extras, adicione datas ISO YYYY-MM-DD:\n"
+        '# holidays = ["2026-01-25", "2026-07-09"]\n'
+        "\n"
+        "[tolerance]\n"
+        "max_residual_minor = 0\n"
+        "tie_epsilon = 0\n"
+        "\n"
+        "# [matching]\n"
+        "# Peso inteiro opcional para desempate por descrição/contraparte (0 = desativado):\n"
+        "# description_weight = 0\n"
+        "\n"
+        "[left]\n"
+        "# Lado esquerdo: normalmente ERP, planilha Excel (.xlsx) ou relatório de vendas\n"
+        'format = "auto"\n'
+        'date_col = "date"\n'
+        'amount_col = "amount"\n'
+        'desc_col = "description"\n'
+        "\n"
+        "[right]\n"
+        "# Lado direito: normalmente extrato bancário (.ofx, .csv ou .xlsx)\n"
+        'format = "auto"\n'
+        'date_col = "date"\n'
+        'amount_col = "amount"\n'
+        'desc_col = "description"\n'
+        "\n"
+        "[output]\n"
+        "overwrite = false\n"
+        "redact_html = true\n"
+        "redact_csv = true\n"
+        'csv_delimiter = ";"\n'
+    ),
+    "bradesco": (
+        "# Configuração do Lastro para conciliação com extrato CSV do Bradesco\n"
+        "# Lado esquerdo (--left): ERP/planilha | Lado direito (--right): extrato Bradesco\n"
+        "\n"
+        "[run]\n"
+        'engine = "global"\n'
+        'currency = "BRL"\n'
+        'timezone = "America/Sao_Paulo"\n'
+        "permissive = false\n"
+        "\n"
+        "[window]\n"
+        "days_before = 1\n"
+        "days_after = 3\n"
+        'calendar_mode = "business"\n'
+        'holidays_preset = "br_national"\n'
+        "\n"
+        "[tolerance]\n"
+        "max_residual_minor = 0\n"
+        "tie_epsilon = 0\n"
+        "\n"
+        "[left]\n"
+        "# ERP ou planilha financeira interna\n"
+        'format = "auto"\n'
+        'date_format = "br"\n'
+        'decimal_convention = "br"\n'
+        'date_col = "Data"\n'
+        'amount_col = "Valor"\n'
+        'desc_col = "Descricao"\n'
+        "\n"
+        "[right]\n"
+        "# Extrato Bradesco CSV (cp1252, separador ';', colunas Crédito/Débito separadas)\n"
+        'format = "csv"\n'
+        'encoding = "cp1252"\n'
+        'delimiter = ";"\n'
+        "skip_rows = 1\n"
+        'date_format = "br"\n'
+        'decimal_convention = "br"\n'
+        'date_col = "Data"\n'
+        'credit_col = "Credito"\n'
+        'debit_col = "Debito"\n'
+        'desc_col = "Historico"\n'
+        'ignore_description_patterns = ["saldo anterior", "total"]\n'
+        "\n"
+        "[output]\n"
+        "overwrite = false\n"
+        "redact_html = true\n"
+        "redact_csv = true\n"
+        'csv_delimiter = ";"\n'
+    ),
+    "inter": (
+        "# Configuração do Lastro para conciliação com extrato CSV do Banco Inter\n"
+        "# Lado esquerdo (--left): ERP/planilha | Lado direito (--right): extrato Inter\n"
+        "\n"
+        "[run]\n"
+        'engine = "global"\n'
+        'currency = "BRL"\n'
+        'timezone = "America/Sao_Paulo"\n'
+        "permissive = false\n"
+        "\n"
+        "[window]\n"
+        "days_before = 1\n"
+        "days_after = 3\n"
+        'calendar_mode = "business"\n'
+        'holidays_preset = "br_national"\n'
+        "\n"
+        "[tolerance]\n"
+        "max_residual_minor = 0\n"
+        "tie_epsilon = 0\n"
+        "\n"
+        "[left]\n"
+        "# ERP ou planilha financeira interna\n"
+        'format = "auto"\n'
+        'date_format = "br"\n'
+        'decimal_convention = "br"\n'
+        'date_col = "Data"\n'
+        'amount_col = "Valor"\n'
+        'desc_col = "Descricao"\n'
+        "\n"
+        "[right]\n"
+        "# Extrato Banco Inter CSV (pula 4 linhas de cabeçalho de conta)\n"
+        'format = "csv"\n'
+        'encoding = "utf-8-sig"\n'
+        'delimiter = ";"\n'
+        "skip_rows = 4\n"
+        'date_format = "br"\n'
+        'decimal_convention = "br"\n'
+        'date_col = "Data Lançamento"\n'
+        'amount_col = "Valor"\n'
+        'desc_col = "Descrição"\n'
+        'ignore_description_patterns = ["saldo anterior", "saldo do dia"]\n'
+        "\n"
+        "[output]\n"
+        "overwrite = false\n"
+        "redact_html = true\n"
+        "redact_csv = true\n"
+        'csv_delimiter = ";"\n'
+    ),
+    "stone": (
+        "# Configuração do Lastro para recebíveis de cartão (Stone vs Extrato Bancário)\n"
+        "# Ajuste as taxas MDR em basis points (ex.: 279 = 2,79%) conforme seu contrato.\n"
+        "\n"
+        "[run]\n"
+        'engine = "global"\n'
+        'currency = "BRL"\n'
+        'timezone = "America/Sao_Paulo"\n'
+        "permissive = false\n"
+        "\n"
+        "[window]\n"
+        "# Liquidação bancária em dias úteis considerando feriados nacionais BR\n"
+        "days_before = 0\n"
+        "days_after = 3\n"
+        'calendar_mode = "business"\n'
+        'holidays_preset = "br_national"\n'
+        "\n"
+        "[tolerance]\n"
+        "max_residual_minor = 0\n"
+        "tie_epsilon = 0\n"
+        "\n"
+        "[fees]\n"
+        'rounding = "half_up"\n'
+        'order = "before_sum"\n'
+        "\n"
+        "[[fees.rules]]\n"
+        'name = "mdr_debito"\n'
+        "rate_bps = 149\n"
+        "\n"
+        "[[fees.rules]]\n"
+        'name = "mdr_credito"\n'
+        "rate_bps = 279\n"
+        "\n"
+        "[left]\n"
+        "# Relatório de vendas/transações Stone (CSV ou XLSX)\n"
+        'format = "auto"\n'
+        'date_format = "br"\n'
+        'decimal_convention = "br"\n'
+        'date_col = "Data da Venda"\n'
+        'amount_col = "Valor Bruto"\n'
+        'desc_col = "Bandeira"\n'
+        "\n"
+        "[right]\n"
+        "# Extrato bancário onde caem os lotes liquidados (OFX, CSV ou XLSX)\n"
+        'format = "auto"\n'
+        'date_format = "br"\n'
+        'decimal_convention = "br"\n'
+        'date_col = "Data"\n'
+        'amount_col = "Valor"\n'
+        'desc_col = "Descricao"\n'
+        "\n"
+        "[output]\n"
+        "overwrite = false\n"
+        "redact_html = true\n"
+        "redact_csv = true\n"
+        'csv_delimiter = ";"\n'
+    ),
+    "stripe": (
+        "# Configuração do Lastro para conciliação Stripe (Balance Transactions vs Banco)\n"
+        "# Padrão USD com taxa 2,90% + $0,30 (ajuste rate_bps/fixed_minor para sua conta).\n"
+        "\n"
+        "[run]\n"
+        'engine = "global"\n'
+        'currency = "USD"\n'
+        'timezone = "UTC"\n'
+        "allow_naive_timestamps = true\n"
+        "permissive = false\n"
+        "\n"
+        "[window]\n"
+        "days_before = 0\n"
+        "days_after = 5\n"
+        'calendar_mode = "business"\n'
+        "\n"
+        "[tolerance]\n"
+        "max_residual_minor = 0\n"
+        "tie_epsilon = 0\n"
+        "\n"
+        "[fees]\n"
+        'rounding = "half_up"\n'
+        'order = "before_sum"\n'
+        "\n"
+        "[[fees.rules]]\n"
+        'name = "stripe_card"\n'
+        "rate_bps = 290\n"
+        "fixed_minor = 30\n"
+        "\n"
+        "[left]\n"
+        "# Exportação CSV de transações do Stripe\n"
+        'format = "csv"\n'
+        'encoding = "utf-8-sig"\n'
+        'delimiter = ","\n'
+        'date_format = "iso"\n'
+        'decimal_convention = "us"\n'
+        'date_col = "Created (UTC)"\n'
+        'amount_col = "Amount"\n'
+        'desc_col = "Description"\n'
+        "\n"
+        "[right]\n"
+        "# Extrato bancário de liquidação (OFX, CSV ou XLSX)\n"
+        'format = "auto"\n'
+        'date_format = "iso"\n'
+        'decimal_convention = "us"\n'
+        'date_col = "date"\n'
+        'amount_col = "amount"\n'
+        'desc_col = "description"\n'
+        "\n"
+        "[output]\n"
+        "overwrite = false\n"
+        "redact_html = true\n"
+        "redact_csv = true\n"
+        'csv_delimiter = ","\n'
+    ),
+}
+
+
+def _handle_init(args: argparse.Namespace) -> int:
+    preset: str = args.preset
+    template = _INIT_PRESETS.get(preset)
+    if template is None:
+        raise ConfigurationError(
+            "Preset desconhecido para lastro init",
+            code="INVALID_INIT_PRESET",
+            safe_context={"field": "preset"},
+        )
+    atomic_write_bytes(
+        args.out,
+        template.encode("utf-8"),
+        base_dir=args.base_dir,
+        overwrite=args.overwrite,
+    )
+    sys.stdout.write(f"Lastro init | preset={preset} | config_output: written\n")
+    return EXIT_OK
 
 
 def _extract_safe_field_label(err: LastroError, *, has_input_location: bool) -> str | None:
@@ -1292,9 +1749,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     run_parser = subparsers.add_parser(
         "run",
-        help="Executa a conciliação entre dois arquivos CSV/OFX e exporta JSON/HTML/CSV.",
+        help="Executa a conciliação entre dois arquivos CSV/OFX/XLSX e exporta JSON/HTML/CSV.",
         description=(
-            "Concilia dois arquivos CSV/OFX com regras explícitas de janela, taxas e lotes.\n"
+            "Concilia dois arquivos CSV/OFX/XLSX com regras explícitas de janela, taxas e lotes.\n"
             "Referência de janela: data_right - data_left em [-days-before, +days-after] "
             "(usualmente ERP/lançamento em --left e extrato/liquidação em --right; "
             "ajuste --days-before se passar o extrato em --left)."
@@ -1326,16 +1783,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="Arquivo TOML de configuração (ex.: lastro.toml). Flags da CLI têm precedência.",
     )
     input_group.add_argument(
+        "--decisions",
+        type=Path,
+        default=None,
+        help="Arquivo JSON de revisões manuais auditáveis (confirmações e reconhecimentos).",
+    )
+    input_group.add_argument(
         "--left-format",
-        choices=("auto", "csv", "ofx"),
+        choices=("auto", "csv", "ofx", "xlsx"),
         default=argparse.SUPPRESS,
-        help="Formato do lado esquerdo: auto (.ofx/.qfx -> OFX, demais -> CSV), csv ou ofx.",
+        help=(
+            "Formato do lado esquerdo: auto (.xlsx -> XLSX, .ofx/.qfx -> OFX, demais -> CSV), "
+            "csv, ofx ou xlsx."
+        ),
     )
     input_group.add_argument(
         "--right-format",
-        choices=("auto", "csv", "ofx"),
+        choices=("auto", "csv", "ofx", "xlsx"),
         default=argparse.SUPPRESS,
-        help="Formato do lado direito: auto (.ofx/.qfx -> OFX, demais -> CSV), csv ou ofx.",
+        help=(
+            "Formato do lado direito: auto (.xlsx -> XLSX, .ofx/.qfx -> OFX, demais -> CSV), "
+            "csv, ofx ou xlsx."
+        ),
+    )
+    input_group.add_argument(
+        "--sheet",
+        default=argparse.SUPPRESS,
+        help="Nome da aba de planilha Excel (.xlsx) para ambos os lados (padrão: primeira aba).",
+    )
+    input_group.add_argument(
+        "--left-sheet",
+        default=argparse.SUPPRESS,
+        help="Override do nome da aba Excel (.xlsx) do lado esquerdo.",
+    )
+    input_group.add_argument(
+        "--right-sheet",
+        default=argparse.SUPPRESS,
+        help="Override do nome da aba Excel (.xlsx) do lado direito.",
     )
     input_group.add_argument(
         "--no-ofx-fitid-key",
@@ -1377,6 +1861,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     columns_group.add_argument(
         "--value-date-col", default=argparse.SUPPRESS, help="Coluna opcional de data-valor."
+    )
+    columns_group.add_argument(
+        "--id-col",
+        default=argparse.SUPPRESS,
+        help="Coluna opcional de identificador único (record_id).",
     )
 
     for side_prefix, side_label in (("left", "esquerdo"), ("right", "direito")):
@@ -1424,6 +1913,11 @@ def build_parser() -> argparse.ArgumentParser:
             f"--{side_prefix}-value-date-col",
             default=argparse.SUPPRESS,
             help=f"Override da coluna de data-valor do lado {side_label}.",
+        )
+        columns_group.add_argument(
+            f"--{side_prefix}-id-col",
+            default=argparse.SUPPRESS,
+            help=f"Override da coluna de identificador único do lado {side_label}.",
         )
 
     csv_format_group = run_parser.add_argument_group("Formato CSV")
@@ -1545,6 +2039,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Contagem de janela de datas (padrão: calendar).",
     )
     policy_group.add_argument(
+        "--holidays-preset",
+        choices=("none", "br_national"),
+        default=argparse.SUPPRESS,
+        help="Preset de feriados bancários em modo business (none ou br_national).",
+    )
+    policy_group.add_argument(
+        "--holiday",
+        action="append",
+        default=argparse.SUPPRESS,
+        metavar="YYYY-MM-DD",
+        help="Feriado adicional em formato ISO YYYY-MM-DD (repetível).",
+    )
+    policy_group.add_argument(
         "--timezone",
         default=argparse.SUPPRESS,
         help="Fuso horário IANA para timestamps com offset (padrão: UTC).",
@@ -1560,6 +2067,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=argparse.SUPPRESS,
         help="Margem de empate em unidades de custo (0).",
+    )
+    policy_group.add_argument(
+        "--description-weight",
+        type=int,
+        default=argparse.SUPPRESS,
+        help=(
+            "Peso inteiro opcional de dissimilaridade de descrição/contraparte "
+            "para desempate (padrão: 0, desativado)."
+        ),
     )
     policy_group.add_argument(
         "--fee-rule",
@@ -1644,6 +2160,42 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Diretório-base opcional para confinar leitura e escrita.",
+    )
+
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Gera um arquivo lastro.toml comentado a partir de um preset pronto.",
+        description=(
+            "Cria um arquivo de configuração lastro.toml pronto para uso com `lastro run --config`."
+        ),
+        epilog=_CLI_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    init_parser.add_argument(
+        "--out",
+        "--output",
+        dest="out",
+        type=Path,
+        default=Path("lastro.toml"),
+        help="Caminho de saída do arquivo TOML (padrão: lastro.toml).",
+    )
+    init_parser.add_argument(
+        "--preset",
+        choices=("default", "bradesco", "inter", "stone", "stripe"),
+        default="default",
+        help="Preset inicial (default, bradesco, inter, stone ou stripe; padrão: default).",
+    )
+    init_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        default=False,
+        help="Permite sobrescrever um arquivo de configuração existente.",
+    )
+    init_parser.add_argument(
+        "--base-dir",
+        type=Path,
+        default=None,
+        help="Diretório-base opcional para confinar a escrita do arquivo.",
     )
 
     bench_parser = subparsers.add_parser(
@@ -1731,6 +2283,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "run":
             return _handle_run(args)
+        if args.command == "init":
+            return _handle_init(args)
         if args.command == "bench":
             return _handle_bench(args)
         raise ConfigurationError("Unknown CLI subcommand", code="UNKNOWN_SUBCOMMAND")

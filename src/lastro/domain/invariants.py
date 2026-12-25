@@ -19,6 +19,7 @@ from lastro.domain.errors import (
     fingerprint_identifier,
 )
 from lastro.domain.money import FeeCalculationOrder, FeeRule, RoundingMode
+from lastro.domain.overrides import ManualDecisions
 from lastro.domain.records import CanonicalRecord, QuarantineRecord, Side
 
 
@@ -497,6 +498,8 @@ def _verify_component_scopes(
     right_by_id: dict[str, CanonicalRecord],
     result: ReconciliationResult,
     config: ReconciliationConfig,
+    *,
+    manual_decisions: ManualDecisions | None = None,
 ) -> None:
     left_to_comp: dict[str, int] = {}
     right_to_comp: dict[str, int] = {}
@@ -596,8 +599,36 @@ def _verify_component_scopes(
             budget_exceeded_left_ids.update(case.left_ids)
             budget_exceeded_right_ids.update(case.right_ids)
 
+    authorized_manual_sigs: set[tuple[frozenset[str], frozenset[str], str | None]] = set()
+    if manual_decisions is not None:
+        for override in manual_decisions.confirms:
+            authorized_manual_sigs.add(
+                (
+                    frozenset(override.left_ids),
+                    frozenset(override.right_ids),
+                    override.fee_rule_name,
+                )
+            )
+
     for decision in result.confirmed:
         decision_fp = fingerprint_identifier(decision.decision_id)
+        if decision.rule_name == "manual_override" and authorized_manual_sigs:
+            manual_sig = (
+                frozenset(decision.left_ids),
+                frozenset(decision.right_ids),
+                decision.explanation.fee_rule_name,
+            )
+            if manual_sig in authorized_manual_sigs:
+                if any(lid in left_to_comp for lid in decision.left_ids) or any(
+                    rid in right_to_comp for rid in decision.right_ids
+                ):
+                    raise InvariantViolationError(
+                        "Manual override overlaps with a solver blocking component",
+                        code="CROSS_COMPONENT_DECISION",
+                        safe_context={"decision_fingerprint": decision_fp},
+                    )
+                continue
+
         decision_comp_idx = _single_component_index(
             decision.left_ids, decision.right_ids, left_to_comp, right_to_comp
         )
@@ -655,6 +686,7 @@ def verify_reconciliation_invariants(
     config: ReconciliationConfig,
     *,
     component_scopes: Sequence[ComponentInvariantScope] | None = None,
+    manual_decisions: ManualDecisions | None = None,
 ) -> None:
     """Verify all structural, monetary, exclusivity, conservation, and metric invariants.
 
@@ -938,7 +970,14 @@ def verify_reconciliation_invariants(
         )
 
     if component_scopes is not None:
-        _verify_component_scopes(component_scopes, left_by_id, right_by_id, result, config)
+        _verify_component_scopes(
+            component_scopes,
+            left_by_id,
+            right_by_id,
+            result,
+            config,
+            manual_decisions=manual_decisions,
+        )
 
     expected_metrics: dict[str, int] = {
         "left_total": len(left_by_id),

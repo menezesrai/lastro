@@ -30,6 +30,15 @@ from lastro.domain.errors import (
     ResourceLimitError,
     SafeContextValue,
 )
+from lastro.domain.holidays import (
+    SUPPORTED_HOLIDAY_PRESETS,
+    brazil_national_holidays,
+    business_day_distance,
+    business_day_ordinal,
+    easter_sunday,
+    is_business_day,
+    preset_holidays,
+)
 from lastro.domain.invariants import (
     ComponentInvariantScope,
     verify_quarantine_invariants,
@@ -42,6 +51,11 @@ from lastro.domain.money import (
     Money,
     RoundingMode,
 )
+from lastro.domain.overrides import (
+    ManualAcknowledgeOverride,
+    ManualConfirmOverride,
+    ManualDecisions,
+)
 from lastro.domain.records import (
     CanonicalRecord,
     QuarantineRecord,
@@ -50,6 +64,7 @@ from lastro.domain.records import (
 )
 
 __all__ = [
+    "SUPPORTED_HOLIDAY_PRESETS",
     "AmbiguityKind",
     "AmbiguousCase",
     "AmountExplanation",
@@ -68,6 +83,9 @@ __all__ = [
     "InputSecurityError",
     "InvariantViolationError",
     "LastroError",
+    "ManualAcknowledgeOverride",
+    "ManualConfirmOverride",
+    "ManualDecisions",
     "MatchCardinality",
     "MatchDecision",
     "Money",
@@ -84,6 +102,12 @@ __all__ = [
     "TolerancePolicy",
     "UnmatchedReasonCode",
     "UnmatchedRecord",
+    "brazil_national_holidays",
+    "business_day_distance",
+    "business_day_ordinal",
+    "easter_sunday",
+    "is_business_day",
+    "preset_holidays",
     "verify_quarantine_invariants",
     "verify_reconciliation_invariants",
 ]

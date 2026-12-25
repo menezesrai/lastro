@@ -7,7 +7,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 
-from lastro.domain.config import CalendarMode, DateWindowPolicy, ReconciliationConfig
+from lastro.domain.config import DateWindowPolicy, ReconciliationConfig
 from lastro.domain.decisions import (
     AmbiguityKind,
     AmbiguousCase,
@@ -60,16 +60,12 @@ class _Groups:
 
 
 def _day(rec: CanonicalRecord, window: DateWindowPolicy) -> int:
-    """Business distance counts Mon-Fri in (earlier, later], without holidays."""
-    day = rec.booking_date.toordinal()
-    if window.calendar_mode is CalendarMode.CALENDAR_DAYS:
-        return day
-    weeks, weekday = divmod(day, 7)
-    return weeks * 5 + min(weekday, 5)
+    """Map booking_date to a monotonic integer day index honoring calendar mode and holidays."""
+    return window.day_ordinal(rec.booking_date)
 
 
 def _in_window(left: CanonicalRecord, right: CanonicalRecord, window: DateWindowPolicy) -> bool:
-    return -window.days_before <= _day(right, window) - _day(left, window) <= window.days_after
+    return window.in_window(left.booking_date, right.booking_date)
 
 
 def _partition(rec: CanonicalRecord) -> tuple[CurrencyCode, int]:

@@ -6,11 +6,13 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from enum import StrEnum
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
-from lastro.domain._validation import require_non_empty_str, require_strict_int
+from lastro.domain._validation import require_non_empty_str, require_plain_date, require_strict_int
 from lastro.domain.errors import ConfigurationError
+from lastro.domain.holidays import SUPPORTED_HOLIDAY_PRESETS, business_day_ordinal
 from lastro.domain.money import FeeCalculationOrder, FeeRule, RoundingMode
 
 _IANA_TZ_RE = re.compile(r"^[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-]+)*$")
@@ -163,6 +165,8 @@ class DateWindowPolicy:
     days_after: int = 3
     calendar_mode: CalendarMode = CalendarMode.CALENDAR_DAYS
     timezone_name: str = "UTC"
+    holidays: tuple[date, ...] = ()
+    holidays_preset: str | None = None
 
     def __post_init__(self) -> None:
         require_strict_int(self.days_before, "days_before", minimum=0, use_config_error=True)
@@ -174,6 +178,53 @@ class DateWindowPolicy:
                 safe_context={"actual_type": type(self.calendar_mode).__name__},
             )
         _validate_timezone_name(self.timezone_name)
+
+        if not isinstance(self.holidays, tuple):
+            raise ConfigurationError(
+                "holidays must be a tuple of datetime.date instances",
+                code="INVALID_HOLIDAYS",
+                safe_context={"field": "holidays"},
+            )
+        validated_holidays: set[date] = set()
+        for item in self.holidays:
+            if isinstance(item, datetime) or not isinstance(item, date):
+                raise ConfigurationError(
+                    "Each entry in holidays must be a plain datetime.date (not datetime)",
+                    code="INVALID_HOLIDAYS",
+                    safe_context={"field": "holidays", "actual_type": type(item).__name__},
+                )
+            validated_holidays.add(item)
+        object.__setattr__(self, "holidays", tuple(sorted(validated_holidays)))
+
+        if self.holidays_preset is not None and (
+            not isinstance(self.holidays_preset, str)
+            or self.holidays_preset not in SUPPORTED_HOLIDAY_PRESETS
+        ):
+            raise ConfigurationError(
+                "Unsupported holidays_preset value",
+                code="INVALID_HOLIDAYS_PRESET",
+                safe_context={"field": "holidays_preset"},
+            )
+
+    def day_ordinal(self, day: date) -> int:
+        """Return a monotonic integer day index respecting calendar mode and holidays."""
+        plain = require_plain_date(day, "day")
+        if self.calendar_mode is CalendarMode.CALENDAR_DAYS:
+            return plain.toordinal()
+        return business_day_ordinal(
+            plain,
+            holidays=self.holidays,
+            preset=self.holidays_preset,
+        )
+
+    def day_distance(self, left_date: date, right_date: date) -> int:
+        """Return signed day distance `right_date - left_date` under this window policy."""
+        return self.day_ordinal(right_date) - self.day_ordinal(left_date)
+
+    def in_window(self, left_date: date, right_date: date) -> bool:
+        """Return True when `right_date` falls in `[-days_before, +days_after]` of `left_date`."""
+        delta = self.day_distance(left_date, right_date)
+        return -self.days_before <= delta <= self.days_after
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,13 +334,21 @@ class ReconciliationConfig:
                 "max_residual_minor": self.tolerance.max_residual_minor,
                 "tie_epsilon": self.tolerance.tie_epsilon,
             },
-            "window": {
-                "calendar_mode": self.window.calendar_mode.value,
-                "days_after": self.window.days_after,
-                "days_before": self.window.days_before,
-                "timezone_name": self.window.timezone_name,
-            },
+            "window": self._canonical_window_dict(),
         }
+
+    def _canonical_window_dict(self) -> dict[str, object]:
+        window_dict: dict[str, object] = {
+            "calendar_mode": self.window.calendar_mode.value,
+            "days_after": self.window.days_after,
+            "days_before": self.window.days_before,
+            "timezone_name": self.window.timezone_name,
+        }
+        if self.window.holidays:
+            window_dict["holidays"] = [day.isoformat() for day in self.window.holidays]
+        if self.window.holidays_preset is not None:
+            window_dict["holidays_preset"] = self.window.holidays_preset
+        return window_dict
 
     def fingerprint(self) -> str:
         """Return the SHA-256 hex digest of the canonical JSON configuration."""

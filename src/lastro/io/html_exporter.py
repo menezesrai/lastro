@@ -151,7 +151,7 @@ _PEP440_BASE_RE = re.compile(
 _ENGINE_LOCAL_TOKEN_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _LONG_DIGIT_RUN_RE = re.compile(r"\d{8,}")
 _EMBEDDED_PAN_RUN_RE = re.compile(r"\d{15,}")
-_ENGINE_CASE_ID_RE = re.compile(r"^(?:exact|global|review|budget)-([0-9a-f]{16})$")
+_ENGINE_CASE_ID_RE = re.compile(r"^(?:exact|global|review|budget|manual)-([0-9a-f]{16})$")
 _NORMALIZER_RECORD_ID_RE = re.compile(r"^(?:left|right)-([0-9a-f]{20})#[1-9]\d{0,6}$")
 _BENCH_RECORD_ID_RE = re.compile(r"^([0-9a-f]{24})$")
 

@@ -8,6 +8,7 @@ from lastro.io.config_loader import (
 )
 from lastro.io.csv_exporter import CSV_EXPORT_COLUMNS, CsvExportOptions, CsvResultExporter
 from lastro.io.csv_loader import CsvColumnMapping, CsvLoadOptions, CsvRecordLoader
+from lastro.io.decisions_loader import MAX_DECISIONS_BYTES, load_manual_decisions
 from lastro.io.html_exporter import (
     HtmlExportOptions,
     HtmlResultExporter,
@@ -30,10 +31,13 @@ from lastro.io.normalizer import (
     resolve_timezone,
 )
 from lastro.io.ofx_loader import OfxLoadOptions, OfxRecordLoader
+from lastro.io.xlsx_loader import MAX_XLSX_ENTRIES, XlsxLoadOptions, XlsxRecordLoader
 
 __all__ = [
     "CSV_EXPORT_COLUMNS",
     "MAX_CONFIG_BYTES",
+    "MAX_DECISIONS_BYTES",
+    "MAX_XLSX_ENTRIES",
     "CsvColumnMapping",
     "CsvExportOptions",
     "CsvLoadOptions",
@@ -49,12 +53,15 @@ __all__ = [
     "OfxRecordLoader",
     "RunFileConfig",
     "SideFileConfig",
+    "XlsxLoadOptions",
+    "XlsxRecordLoader",
     "build_canonical_content_key",
     "build_raw_fingerprint",
     "build_record_id",
     "default_decimal_places",
     "format_amount_equation",
     "format_minor_currency",
+    "load_manual_decisions",
     "load_run_config",
     "normalize_description",
     "normalize_optional_identifier",
