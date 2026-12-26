@@ -1,61 +1,63 @@
 # Lastro
 
-Ferramenta em Python para conciliar planilhas ou exportações de ERP (CSV ou Excel `.xlsx`) com extratos bancários (OFX, CSV ou `.xlsx`) rodando 100% local, mesmo quando os dois arquivos não têm um ID em comum.
+English | [Português](README.pt-BR.md)
 
-O app consegue ler arquivos de extrato (OFX, CSV ou Excel) e planilha/ERP, faz as contas em centavos precisamente e lida com atraso de feriado/fim de semana, taxa de maquininha e vendas agrupadas em lote. Ele também separa casos ambíguos ou duplicados para revisão manual, e consegue isolar linhas com dados inválidos em quarentena.
+Python tool for reconciling spreadsheets or ERP exports (CSV or Excel `.xlsx`) against bank statements (OFX, CSV, or `.xlsx`) completely locally, even when the two files don't share a common ID.
 
-Feito em Python 3.11+ usando só a biblioteca padrão no core (com um extra opcional pra abrir em janela própria no Windows).
+It reads bank statements (OFX, CSV, or Excel) and spreadsheet/ERP files, does all the math in integer cents, and handles weekend/holiday settlement delays, card processor fees, and batched sales. It also sets aside ambiguous or duplicate cases for manual review, and isolates malformed rows in quarantine.
 
-![Interface local do Lastro](docs/assets/lastro-ui.png)
+Built with Python 3.11+ using the standard library only in the core (with an optional extra to open in its own Windows window).
 
-## Testar rápido com os exemplos
+![Lastro local interface](docs/assets/lastro-ui.png)
 
-A pasta `examples/` já traz um conjunto fictício pronto (`erp.csv`, `extrato.ofx` e `lastro.toml`) com recebimentos 1:1, venda no cartão com MDR atravessando feriado nacional, lote 2:1, um caso ambíguo para revisão e lançamentos órfãos.
+## Quick test with the examples
 
-Pela interface web:
+The `examples/` folder comes with a small sample dataset (`erp.csv`, `extrato.ofx`, and `lastro.toml`) covering 1:1 payouts, a card sale with MDR crossing a national holiday, a 2:1 batch, one ambiguous case for review, and unmatched entries.
+
+Using the local UI:
 
 ```bash
 uv run lastro ui
 ```
 
-Arraste `examples/erp.csv` e `examples/extrato.ofx`, importe `examples/lastro.toml` em `Configurações` e clique em `Conciliar`.
+Drop `examples/erp.csv` and `examples/extrato.ofx`, import `examples/lastro.toml` under Settings (`Configurações`), and click Reconcile (`Conciliar`).
 
-Ou direto pelo terminal:
+Or directly from the terminal:
 
 ```bash
-uv run lastro run --config examples/lastro.toml --left examples/erp.csv --right examples/extrato.ofx --html-out relatorio.html
+uv run lastro run --config examples/lastro.toml --left examples/erp.csv --right examples/extrato.ofx --html-out report.html
 ```
 
-## Usar a interface local (`lastro ui`)
+## Using the local interface (`lastro ui`)
 
-Se você não quiser montar comandos no terminal, dá para usar a interface local. No Windows, você pode baixar direto o `Lastro.exe` na página de Releases ou rodar localmente em janela própria:
+If you'd rather not build CLI commands, you can use the local UI. On Windows, you can download `Lastro.exe` directly from the Releases page or run it locally in its own window:
 
 ```bash
 uv sync --extra desktop
 uv run lastro ui
-# ou, para abrir no navegador padrão:
+# or open it in your default browser instead:
 uv run lastro ui --browser
 ```
 
-Sem o extra `desktop` instalado, `uv run lastro ui` sobe o servidor local só em `127.0.0.1` e abre automaticamente no navegador. Na interface você arrasta a planilha e o extrato, vê o resumo dos valores em R$, resolve as ambiguidades clicando na tela e baixa o relatório HTML offline, o CSV, o `decisions.json` com suas escolhas e um `lastro.toml` pronto para reaproveitar depois.
+Without the `desktop` extra installed, `uv run lastro ui` starts a local server bound only to `127.0.0.1` and opens automatically in your browser. In the interface you drag and drop the spreadsheet and statement, see the totals summary, resolve ambiguous cases by clicking right on screen, and download the offline HTML report, CSV export, `decisions.json` with your choices, and a `lastro.toml` ready to reuse later.
 
-## Usar no terminal (CLI)
+## Using the terminal (CLI)
 
-Se preferir automatizar ou rodar em lote pelo terminal:
+If you prefer automating or running batch jobs from the terminal:
 
 ```bash
-# 1. Inspecionar um arquivo para ver formato, encoding, delimitador, abas e colunas sugeridas
-uv run lastro inspect extrato.csv
+# 1. Inspect a file to see format, encoding, delimiter, sheets, and suggested columns
+uv run lastro inspect statement.csv
 
-# 2. Gerar um lastro.toml a partir de um preset (default, bradesco, inter, stone, stripe)
+# 2. Generate a lastro.toml from a preset (default, bradesco, inter, stone, stripe)
 uv run lastro init --preset bradesco --out lastro.toml
 
-# 3. Rodar a conciliação usando o arquivo de configuração e gerar HTML e CSV
-uv run lastro run --left erp.xlsx --right extrato.ofx --config lastro.toml --html-out relatorio.html --csv-out resultado.csv
+# 3. Run reconciliation with the config file and export HTML and CSV
+uv run lastro run --left erp.xlsx --right statement.ofx --config lastro.toml --html-out report.html --csv-out result.csv
 
-# 4. Reexecutar aplicando revisões manuais salvas no decisions.json
-uv run lastro run --left erp.xlsx --right extrato.ofx --config lastro.toml --decisions decisions.json --html-out relatorio_final.html
+# 4. Re-run applying manual reviews saved in decisions.json
+uv run lastro run --left erp.xlsx --right statement.ofx --config lastro.toml --decisions decisions.json --html-out final_report.html
 
-# 5. Rodar o benchmark sintético com gabarito (sem usar dados reais)
+# 5. Run the synthetic benchmark with ground truth (no real data)
 uv run lastro bench --seed 0
 ```
