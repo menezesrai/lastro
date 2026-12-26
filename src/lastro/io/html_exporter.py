@@ -143,6 +143,17 @@ def format_minor_currency(amount_minor: int, currency: CurrencyCode) -> str:
     return f"{currency.code} {sign}{grouped_whole},{frac_str}"
 
 
+def format_signed_minor_currency(amount_minor: int, currency: CurrencyCode) -> str:
+    """Format an integer minor-unit amount with an explicit `+` / `-` sign for non-zero values."""
+    formatted = format_minor_currency(amount_minor, currency)
+    if amount_minor > 0:
+        prefix = f"{currency.code} "
+        if formatted.startswith(prefix):
+            return f"{prefix}+{formatted[len(prefix):]}"
+        return f"+{formatted}"
+    return formatted
+
+
 def format_amount_equation(explanation: AmountExplanation) -> str:
     """Format the exact integer accounting identity `left - right = fee + adjustment + residual`."""
     if not isinstance(explanation, AmountExplanation):
@@ -446,6 +457,7 @@ def _serialize_explanation(
         "fee_formatted": format_minor_currency(explanation.fee_minor, currency),
         "fee_minor": explanation.fee_minor,
         "fee_rule_name": _clean_optional_text(explanation.fee_rule_name, redact_pii=redact_pii),
+        "fee_signed_formatted": format_signed_minor_currency(explanation.fee_minor, currency),
         "left_total_formatted": format_minor_currency(explanation.left_total_minor, currency),
         "left_total_minor": explanation.left_total_minor,
         "residual_formatted": format_minor_currency(explanation.residual_minor, currency),
@@ -576,7 +588,15 @@ def _serialize_ambiguous(
 ) -> dict[str, JsonValue]:
     sorted_hypotheses = sorted(
         case.hypotheses,
-        key=lambda h: (h.cost_units, h.left_ids, h.right_ids, h.rule_name),
+        key=lambda h: (
+            h.cost_units,
+            h.left_ids,
+            h.right_ids,
+            h.rule_name,
+            h.explanation.fee_rule_name or "",
+            h.explanation.fee_minor,
+            h.explanation.residual_minor,
+        ),
     )
     hypotheses: list[JsonValue] = [
         _serialize_hypothesis(
@@ -672,7 +692,7 @@ def _serialize_quarantined(
 
 
 def _serialize_audit(audit: AuditMetadata, *, redact_pii: bool) -> dict[str, JsonValue]:
-    return {
+    out: dict[str, JsonValue] = {
         "config_fingerprint": _clean_sha256_metadata(
             audit.config_fingerprint, redact_pii=redact_pii
         ),
@@ -690,6 +710,14 @@ def _serialize_audit(audit: AuditMetadata, *, redact_pii: bool) -> dict[str, Jso
         ),
         "seed": audit.seed,
     }
+    if audit.manual_decisions_hash is not None or audit.manual_overrides_count > 0:
+        out["manual_decisions_hash"] = (
+            _clean_sha256_metadata(audit.manual_decisions_hash, redact_pii=redact_pii)
+            if audit.manual_decisions_hash is not None
+            else None
+        )
+        out["manual_overrides_count"] = audit.manual_overrides_count
+    return out
 
 
 def _serialize_metrics(metrics: ReconciliationMetrics) -> dict[str, JsonValue]:
@@ -934,7 +962,15 @@ def _render_static_fallback_sections(
             )
             sorted_hyps = sorted(
                 case.hypotheses,
-                key=lambda h: (h.cost_units, h.left_ids, h.right_ids, h.rule_name),
+                key=lambda h: (
+                    h.cost_units,
+                    h.left_ids,
+                    h.right_ids,
+                    h.rule_name,
+                    h.explanation.fee_rule_name or "",
+                    h.explanation.fee_minor,
+                    h.explanation.residual_minor,
+                ),
             )
             rows.append(
                 '<tr class="row-case">'
@@ -990,10 +1026,18 @@ def _render_static_fallback_sections(
                 redacted_note = (
                     ' <span class="status-warn">· ID mascarado</span>' if h_redacted else ""
                 )
+                h_signed_fee = format_signed_minor_currency(
+                    hyp.explanation.fee_minor, hyp.explanation.currency
+                )
+                h_fee_note = (
+                    f" · taxa {_esc(h_signed_fee)}"
+                    if (hyp.explanation.fee_minor != 0 or hyp.explanation.fee_rule_name is not None)
+                    else ""
+                )
                 rows.append(
                     '<tr class="row-hyp">'
                     "<td>"
-                    f'<div class="muted">Opção {idx} · {h_card}{redacted_note}</div>'
+                    f'<div class="muted">Opção {idx} · {h_card}{h_fee_note}{redacted_note}</div>'
                     f'<div class="cell-sub mono">{h_rule} · custo {hyp.cost_units}</div>'
                     "</td>"
                     f"<td>{h_left_html}</td>"
@@ -1759,12 +1803,16 @@ _JS = """
       delete selectedAcks[ackKey("RIGHT", rid)];
     });
     var exp = hyp.explanation || {};
+    var hasFee = Boolean(
+      exp.fee_rule_name || (typeof exp.fee_minor === "number" && exp.fee_minor !== 0)
+    );
     selectedConfirms[key] = {
       caseId: caseId,
       hypIdx: hypIdx,
       left_ids: leftIds,
       right_ids: rightIds,
       fee_rule_name: exp.fee_rule_name || null,
+      fee_amount_minor: hasFee && typeof exp.fee_minor === "number" ? exp.fee_minor : null,
       has_redacted_ids: Boolean(hyp.has_redacted_ids)
     };
     updateReviewBar();
@@ -1809,6 +1857,9 @@ _JS = """
         };
         if (item.fee_rule_name) {
           entry.fee_rule_name = item.fee_rule_name;
+        }
+        if (typeof item.fee_amount_minor === "number") {
+          entry.fee_amount_minor = item.fee_amount_minor;
         }
         var reasonText = String(hypReasons[key] || "").trim();
         if (reasonText) {
@@ -2170,8 +2221,19 @@ _JS = """
         var isSelected = Boolean(selectedConfirms[key]);
         var hTr = el("tr", isSelected ? "row-hyp is-selected" : "row-hyp");
 
+        var exp = hyp.explanation || {};
         var hTd = el("td", "");
-        var hLabel = el("div", "muted", "Opção " + (idx + 1) + " · " + hyp.cardinality_label);
+        var hFeePart =
+          exp.fee_minor && exp.fee_minor !== 0
+            ? " · taxa " + (exp.fee_signed_formatted || exp.fee_formatted || "")
+            : exp.fee_rule_name
+              ? " · taxa " + (exp.fee_signed_formatted || exp.fee_formatted || "")
+              : "";
+        var hLabel = el(
+          "div",
+          "muted",
+          "Opção " + (idx + 1) + " · " + hyp.cardinality_label + hFeePart
+        );
         if (hyp.has_redacted_ids) {
           hLabel.appendChild(el("span", "status-warn", " · ID mascarado"));
         }
@@ -2189,7 +2251,6 @@ _JS = """
         hrTd.appendChild(renderSideRecords("RIGHT", hyp.right_ids));
         hTr.appendChild(hrTd);
 
-        var exp = hyp.explanation || {};
         hTr.appendChild(el("td", "mono cell-eq", exp.equation || ""));
 
         var actTd = el("td", "col-action");
@@ -2749,6 +2810,19 @@ class HtmlResultExporter:
         esc_cfg_fp = _esc(_clean_sha256_metadata(audit.config_fingerprint, redact_pii=redact))
         esc_left_sha = _esc(_clean_sha256_metadata(audit.left_source_sha256, redact_pii=redact))
         esc_right_sha = _esc(_clean_sha256_metadata(audit.right_source_sha256, redact_pii=redact))
+        manual_audit_html = ""
+        if audit.manual_decisions_hash is not None or audit.manual_overrides_count > 0:
+            esc_manual_sha = (
+                _esc(_clean_sha256_metadata(audit.manual_decisions_hash, redact_pii=redact))
+                if audit.manual_decisions_hash is not None
+                else "—"
+            )
+            manual_audit_html = (
+                '<div class="audit-item"><span class="field-label">Revisões manuais</span>'
+                f'<span class="mono">{audit.manual_overrides_count}</span></div>\n'
+                '<div class="audit-item"><span class="field-label">Revisões SHA-256</span>'
+                f'<span class="mono">{esc_manual_sha}</span></div>\n'
+            )
 
         privacy_indicator = (
             '<span class="privacy-status">Privacidade ativa</span>\n'
@@ -2826,6 +2900,7 @@ class HtmlResultExporter:
             f'<span class="mono">{esc_left_sha}</span></div>\n'
             '<div class="audit-item"><span class="field-label">Direita SHA-256</span>'
             f'<span class="mono">{esc_right_sha}</span></div>\n'
+            f"{manual_audit_html}"
             "</div>\n"
             "</div>\n"
             "</details>\n"
@@ -2889,4 +2964,5 @@ __all__ = [
     "HtmlResultExporter",
     "format_amount_equation",
     "format_minor_currency",
+    "format_signed_minor_currency",
 ]

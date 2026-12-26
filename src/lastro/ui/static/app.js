@@ -7,14 +7,21 @@
   const HAS_SERVER_WINDOW_CONTROLS = Boolean(
     windowControlsMeta && windowControlsMeta.getAttribute("content") === "1"
   );
+  const allowShutdownMeta = document.querySelector('meta[name="lastro-allow-shutdown"]');
+  const HAS_ALLOW_SHUTDOWN = Boolean(
+    allowShutdownMeta && allowShutdownMeta.getAttribute("content") === "1"
+  );
   const HAS_PREVIEW_WINDOW_CONTROLS =
     new URLSearchParams(window.location.search).get("desktop") === "1";
   const SHOW_WINDOW_CONTROLS = HAS_SERVER_WINDOW_CONTROLS || HAS_PREVIEW_WINDOW_CONTROLS;
 
   const INTERNAL_HASH_ID_RE = /^(?:left|right)-[0-9a-f]{12,}#\d+$/i;
+  const DEFAULT_DESC_WEIGHT = 500;
 
   const state = {
     presets: {},
+    importedConfig: null,
+    redactPiiTouched: false,
     slots: {
       left: null,
       right: null,
@@ -26,6 +33,8 @@
     },
     expandedGroups: {},
     lastResult: null,
+    stateVersion: null,
+    resultVersion: null,
     activeTab: "all",
     searchQuery: "",
     busy: false,
@@ -302,6 +311,51 @@
     byId(slot + "-ignore-patterns").value = patterns;
   }
 
+  function invalidateSessionResult(clearDecisions) {
+    state.lastResult = null;
+    state.resultVersion = null;
+    state.dirtyConfig = false;
+    state.expandedGroups = {};
+    if (clearDecisions) {
+      state.activeDecisions = { confirm: [], acknowledge_unmatched: [] };
+      state.decisionsDirty = false;
+    }
+    const resultsSection = byId("results-section");
+    if (resultsSection) {
+      resultsSection.hidden = true;
+    }
+    const resultsList = byId("results-list");
+    if (resultsList) {
+      resultsList.replaceChildren();
+    }
+    const finSummary = byId("financial-summary");
+    if (finSummary) {
+      finSummary.replaceChildren();
+    }
+    const auditGrid = byId("audit-grid");
+    if (auditGrid) {
+      auditGrid.replaceChildren();
+    }
+    setFilesOpen(true);
+  }
+
+  function syncDescWeightVisibility() {
+    const toggle = byId("rule-desc-tiebreak");
+    const weightInput = byId("rule-desc-weight");
+    if (!toggle || !weightInput) {
+      return;
+    }
+    if (toggle.checked) {
+      const current = parseInt(weightInput.value || "0", 10);
+      if (!Number.isInteger(current) || current < 1) {
+        weightInput.value = String(DEFAULT_DESC_WEIGHT);
+      }
+      weightInput.hidden = false;
+    } else {
+      weightInput.hidden = true;
+    }
+  }
+
   async function uploadFile(slot, file) {
     hideAlert();
     try {
@@ -314,17 +368,25 @@
         body: file,
       });
       const data = await response.json();
+      if (typeof data.state_version === "number") {
+        state.stateVersion = data.state_version;
+      }
 
       if (slot === "left" || slot === "right") {
         state.slots[slot] = data;
         populateSideFromInspection(slot, data);
-        if (state.lastResult) {
-          state.dirtyConfig = true;
+        if (state.importedConfig && state.importedConfig[slot]) {
+          applySideConfigToForm(slot, state.importedConfig[slot]);
         }
+        invalidateSessionResult(true);
         updateFooter();
       } else if (slot === "config") {
+        state.importedConfig = data.config || null;
+        state.redactPiiTouched = false;
         applyConfigToForm(data.config);
+        invalidateSessionResult(false);
         markSettingsModified();
+        updateFooter();
         showAlert("Importado", data.display_name, true);
       } else if (slot === "decisions") {
         const dec = data.decisions || {};
@@ -355,12 +417,15 @@
         body: JSON.stringify({ slot: slot, sheet_name: sheetName }),
       });
       const data = await response.json();
+      if (typeof data.state_version === "number") {
+        state.stateVersion = data.state_version;
+      }
       state.slots[slot] = data;
       populateSideFromInspection(slot, data);
       if (state.lastResult) {
-        state.dirtyConfig = true;
-        updateFooter();
+        invalidateSessionResult(false);
       }
+      updateFooter();
     } catch (err) {
       showAlert("Erro ao ler aba", err.message, false);
     }
@@ -399,6 +464,20 @@
     }
     toggleAmountModeFields(slot);
 
+    if (sideCfg.sheet) {
+      const sheetSelect = byId("sheet-" + slot);
+      if (sheetSelect) {
+        const hasOpt = Array.from(sheetSelect.options).some(function (o) {
+          return o.value === sideCfg.sheet;
+        });
+        if (!hasOpt) {
+          const opt = el("option", "", sideCfg.sheet);
+          opt.value = sideCfg.sheet;
+          sheetSelect.appendChild(opt);
+        }
+        sheetSelect.value = sideCfg.sheet;
+      }
+    }
     if (sideCfg.desc_col !== undefined && sideCfg.desc_col !== null) {
       byId(slot + "-desc-col").value = sideCfg.desc_col;
     }
@@ -436,15 +515,22 @@
     if (cfg.max_residual_minor !== undefined && cfg.max_residual_minor !== null) {
       byId("adv-max-residual").value = String(cfg.max_residual_minor);
     }
-    byId("rule-desc-tiebreak").checked = Boolean(
-      cfg.description_weight && cfg.description_weight > 0
-    );
+    const descWeight =
+      typeof cfg.description_weight === "number" && cfg.description_weight > 0
+        ? cfg.description_weight
+        : 0;
+    byId("rule-desc-tiebreak").checked = descWeight > 0;
+    byId("rule-desc-weight").value = String(descWeight > 0 ? descWeight : DEFAULT_DESC_WEIGHT);
+    syncDescWeightVisibility();
     if (cfg.fee_order) {
       byId("rule-fee-order").value = cfg.fee_order;
     }
     byId("adv-permissive").checked = Boolean(cfg.permissive);
     byId("adv-no-fitid").checked = Boolean(cfg.no_ofx_fitid_key);
     byId("adv-naive-ts").checked = Boolean(cfg.allow_naive_timestamps);
+    if (typeof cfg.redact_html === "boolean") {
+      byId("export-redact-pii").checked = cfg.redact_html;
+    }
 
     state.feeRules = Array.isArray(cfg.fee_rules)
       ? cfg.fee_rules.map(function (r, idx) {
@@ -452,6 +538,10 @@
             name: r.name || "taxa_" + (idx + 1),
             rateText: formatScaledInt(r.rate_bps || 0, 2),
             fixedText: formatScaledInt(r.fixed_minor || 0, 2),
+            min_fee_minor:
+              typeof r.min_fee_minor === "number" ? r.min_fee_minor : null,
+            max_fee_minor:
+              typeof r.max_fee_minor === "number" ? r.max_fee_minor : null,
           };
         })
       : [];
@@ -526,6 +616,10 @@
   function collectSidePayload(slot) {
     const slotInfo = state.slots[slot];
     const insp = slotInfo ? slotInfo.inspection : null;
+    const baseSide =
+      state.importedConfig && state.importedConfig[slot]
+        ? state.importedConfig[slot]
+        : null;
     const amountMode = byId(slot + "-amount-mode").value;
     const rawPatterns = byId(slot + "-ignore-patterns")
       .value.split(",")
@@ -535,7 +629,9 @@
       .filter(Boolean);
 
     const sideObj = {
-      format: insp ? insp.detected_format : "auto",
+      format:
+        (baseSide && baseSide.format) ||
+        (insp ? insp.detected_format : "auto"),
       encoding: byId(slot + "-encoding").value.trim() || "utf-8-sig",
       delimiter: byId(slot + "-delimiter").value || null,
       skip_rows: Math.max(0, parseInt(byId(slot + "-skip-rows").value || "0", 10) || 0),
@@ -548,6 +644,21 @@
       ignore_description_patterns: rawPatterns,
     };
 
+    if (baseSide) {
+      if (baseSide.currency_col) {
+        sideObj.currency_col = baseSide.currency_col;
+      }
+      if (baseSide.strong_key_col) {
+        sideObj.strong_key_col = baseSide.strong_key_col;
+      }
+      if (baseSide.counterparty_col) {
+        sideObj.counterparty_col = baseSide.counterparty_col;
+      }
+      if (baseSide.value_date_col) {
+        sideObj.value_date_col = baseSide.value_date_col;
+      }
+    }
+
     if (amountMode === "credit_debit") {
       sideObj.credit_col = byId(slot + "-credit-col").value.trim() || null;
       sideObj.debit_col = byId(slot + "-debit-col").value.trim() || null;
@@ -557,12 +668,19 @@
 
     const sheetSelect = byId("sheet-" + slot);
     if (insp && insp.detected_format === "xlsx") {
-      sideObj.sheet = sheetSelect.value || insp.selected_sheet || null;
+      sideObj.sheet =
+        sheetSelect.value ||
+        (baseSide && baseSide.sheet) ||
+        insp.selected_sheet ||
+        null;
+    } else if (baseSide && baseSide.sheet) {
+      sideObj.sheet = baseSide.sheet;
     }
     return sideObj;
   }
 
   function collectConfigPayload(includeDecisions) {
+    const baseCfg = state.importedConfig;
     const parsedFees = [];
     for (let i = 0; i < state.feeRules.length; i += 1) {
       const rule = state.feeRules[i];
@@ -573,11 +691,18 @@
           "Valor inválido na taxa '" + (rule.name || "taxa_" + (i + 1)) + "'."
         );
       }
-      parsedFees.push({
+      const feeEntry = {
         name: (rule.name || "").trim() || "taxa_" + (i + 1),
         rate_bps: rateBps,
         fixed_minor: fixedMinor,
-      });
+      };
+      if (typeof rule.min_fee_minor === "number") {
+        feeEntry.min_fee_minor = rule.min_fee_minor;
+      }
+      if (typeof rule.max_fee_minor === "number") {
+        feeEntry.max_fee_minor = rule.max_fee_minor;
+      }
+      parsedFees.push(feeEntry);
     }
 
     const extraHolidays = byId("adv-holidays")
@@ -587,8 +712,22 @@
       })
       .filter(Boolean);
 
+    let descriptionWeight = 0;
+    if (byId("rule-desc-tiebreak").checked) {
+      const rawWeight = parseInt(byId("rule-desc-weight").value || "", 10);
+      descriptionWeight =
+        Number.isInteger(rawWeight) && rawWeight >= 1 ? rawWeight : DEFAULT_DESC_WEIGHT;
+    }
+
+    const redactChecked = byId("export-redact-pii").checked;
+    const redactJsonValue =
+      !state.redactPiiTouched && baseCfg && typeof baseCfg.redact_json === "boolean"
+        ? baseCfg.redact_json
+        : redactChecked;
+
     const payload = {
-      engine: "global",
+      ignore_uploaded_config: !baseCfg,
+      engine: (baseCfg && baseCfg.engine) || "global",
       currency: (byId("adv-currency").value || "BRL").trim().toUpperCase(),
       timezone: (byId("adv-timezone").value || "America/Sao_Paulo").trim(),
       days_before: Math.max(0, parseInt(byId("rule-days-before").value || "0", 10) || 0),
@@ -597,14 +736,33 @@
       holidays_preset: byId("rule-br-holidays").checked ? "br_national" : null,
       holidays: extraHolidays,
       max_residual_minor: Math.max(0, parseInt(byId("adv-max-residual").value || "0", 10) || 0),
-      description_weight: byId("rule-desc-tiebreak").checked ? 20 : 0,
+      tie_epsilon: baseCfg && typeof baseCfg.tie_epsilon === "number" ? baseCfg.tie_epsilon : 0,
+      description_weight: descriptionWeight,
+      max_group_size:
+        baseCfg && typeof baseCfg.max_group_size === "number" ? baseCfg.max_group_size : 6,
+      max_component_size:
+        baseCfg && typeof baseCfg.max_component_size === "number"
+          ? baseCfg.max_component_size
+          : 128,
+      max_search_nodes:
+        baseCfg && typeof baseCfg.max_search_nodes === "number"
+          ? baseCfg.max_search_nodes
+          : 50000,
+      component_timeout_ms:
+        baseCfg && typeof baseCfg.component_timeout_ms === "number"
+          ? baseCfg.component_timeout_ms
+          : 2000,
+      seed: baseCfg && typeof baseCfg.seed === "number" ? baseCfg.seed : 0,
+      rounding: (baseCfg && baseCfg.rounding) || "half_up",
       fee_order: byId("rule-fee-order").value,
       fee_rules: parsedFees,
       permissive: byId("adv-permissive").checked,
       no_ofx_fitid_key: byId("adv-no-fitid").checked,
       allow_naive_timestamps: byId("adv-naive-ts").checked,
-      redact_html: byId("export-redact-pii").checked,
-      redact_csv: byId("export-redact-pii").checked,
+      csv_delimiter: (baseCfg && baseCfg.csv_delimiter) || ";",
+      redact_html: redactChecked,
+      redact_csv: redactChecked,
+      redact_json: redactJsonValue,
       left: collectSidePayload("left"),
       right: collectSidePayload("right"),
     };
@@ -620,6 +778,9 @@
           };
           if (c.fee_rule_name) {
             item.fee_rule_name = c.fee_rule_name;
+          }
+          if (typeof c.fee_amount_minor === "number") {
+            item.fee_amount_minor = c.fee_amount_minor;
           }
           if (c.reason || reason) {
             item.reason = c.reason || reason;
@@ -667,6 +828,8 @@
       });
       const data = await response.json();
       state.lastResult = data;
+      state.resultVersion =
+        typeof data.result_version === "number" ? data.result_version : state.stateVersion;
       state.dirtyConfig = false;
       state.decisionsDirty = false;
       state.expandedGroups = {};
@@ -702,15 +865,31 @@
     return true;
   }
 
+  function sameHypothesisConfirm(c, hyp) {
+    if (!sameIdList(c.left_ids, hyp.left_ids) || !sameIdList(c.right_ids, hyp.right_ids)) {
+      return false;
+    }
+    const exp = hyp.explanation || {};
+    const hypFeeRule = exp.fee_rule_name || null;
+    const cFeeRule = c.fee_rule_name || null;
+    if (cFeeRule !== hypFeeRule) {
+      return false;
+    }
+    const hasFee = Boolean(hypFeeRule || (typeof exp.fee_minor === "number" && exp.fee_minor !== 0));
+    const hypFeeAmt = hasFee && typeof exp.fee_minor === "number" ? exp.fee_minor : null;
+    const cFeeAmt = typeof c.fee_amount_minor === "number" ? c.fee_amount_minor : null;
+    return cFeeAmt === hypFeeAmt;
+  }
+
   function isHypothesisSelected(hyp) {
     return state.activeDecisions.confirm.some(function (c) {
-      return sameIdList(c.left_ids, hyp.left_ids) && sameIdList(c.right_ids, hyp.right_ids);
+      return sameHypothesisConfirm(c, hyp);
     });
   }
 
   function toggleHypothesisSelection(hyp) {
     const existingIdx = state.activeDecisions.confirm.findIndex(function (c) {
-      return sameIdList(c.left_ids, hyp.left_ids) && sameIdList(c.right_ids, hyp.right_ids);
+      return sameHypothesisConfirm(c, hyp);
     });
     if (existingIdx >= 0) {
       state.activeDecisions.confirm.splice(existingIdx, 1);
@@ -740,8 +919,15 @@
         left_ids: hyp.left_ids.slice(),
         right_ids: hyp.right_ids.slice(),
       };
-      if (hyp.explanation && hyp.explanation.fee_rule_name) {
-        entry.fee_rule_name = hyp.explanation.fee_rule_name;
+      const exp = hyp.explanation || {};
+      if (exp.fee_rule_name) {
+        entry.fee_rule_name = exp.fee_rule_name;
+      }
+      if (
+        (exp.fee_rule_name || (typeof exp.fee_minor === "number" && exp.fee_minor !== 0)) &&
+        typeof exp.fee_minor === "number"
+      ) {
+        entry.fee_amount_minor = exp.fee_minor;
       }
       state.activeDecisions.confirm.push(entry);
     }
@@ -1108,8 +1294,17 @@
       hTr.appendChild(buildTextCell(hlSum.text, hlSum.title, false));
       hTr.appendChild(buildTextCell(hrSum.text, hrSum.title, false));
 
+      const hasHypFee = Boolean(
+        exp.fee_rule_name || (typeof exp.fee_minor === "number" && exp.fee_minor !== 0)
+      );
+      const feePart = hasHypFee
+        ? " · taxa " + (exp.fee_signed_formatted || exp.fee_formatted || "")
+        : "";
       const optLabel =
-        "Opção " + (idx + 1) + (hyp.cardinality && hyp.cardinality !== "1:1" ? " · " + hyp.cardinality : "");
+        "Opção " +
+        (idx + 1) +
+        (hyp.cardinality && hyp.cardinality !== "1:1" ? " · " + hyp.cardinality : "") +
+        feePart;
       const optTd = el("td", "col-status cell-muted", optLabel);
       if (exp.equation) {
         optTd.title = exp.equation;
@@ -1330,6 +1525,10 @@
       ["Planilha SHA-256", audit.left_source_sha256 || "—"],
       ["Extrato SHA-256", audit.right_source_sha256 || "—"],
     ];
+    if (audit.manual_decisions_hash || (audit.manual_overrides_count && audit.manual_overrides_count > 0)) {
+      rows.push(["Revisões manuais", String(audit.manual_overrides_count || 0)]);
+      rows.push(["Revisões SHA-256", audit.manual_decisions_hash || "—"]);
+    }
     rows.forEach(function (pair) {
       const box = el("div", "audit-item");
       box.appendChild(el("span", "audit-label", pair[0]));
@@ -1377,7 +1576,10 @@
     byId("export-menu").open = false;
     downloadEndpoint(
       "/api/export/html",
-      { redact_pii: byId("export-redact-pii").checked },
+      {
+        redact_pii: byId("export-redact-pii").checked,
+        state_version: state.resultVersion,
+      },
       "relatorio-lastro.html"
     );
   }
@@ -1507,8 +1709,38 @@
     });
   }
 
+  function wireShutdownButton() {
+    const shutdownBtn = byId("btn-shutdown-server");
+    if (!shutdownBtn || !HAS_ALLOW_SHUTDOWN || SHOW_WINDOW_CONTROLS) {
+      return;
+    }
+    shutdownBtn.hidden = false;
+    shutdownBtn.addEventListener("click", async function () {
+      shutdownBtn.disabled = true;
+      try {
+        await apiFetch("/api/shutdown", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        setSettingsOpen(false);
+        byId("btn-reconcile").disabled = true;
+        byId("footer-status").textContent = "Encerrado";
+        showAlert(
+          "Encerrado",
+          "O servidor local do Lastro foi encerrado. Você já pode fechar esta aba.",
+          true
+        );
+      } catch (err) {
+        shutdownBtn.disabled = false;
+        showAlert("Erro ao encerrar", err.message, false);
+      }
+    });
+  }
+
   async function init() {
     wireWindowControls();
+    wireShutdownButton();
     wireDropzone("left");
     wireDropzone("right");
 
@@ -1582,10 +1814,21 @@
       }
     });
 
+    byId("rule-desc-tiebreak").addEventListener("change", function () {
+      syncDescWeightVisibility();
+      markSettingsModified();
+    });
+
+    byId("export-redact-pii").addEventListener("change", function () {
+      state.redactPiiTouched = true;
+    });
+
     byId("preset-select").addEventListener("change", function (ev) {
       const presetId = ev.target.value;
       const cfg = state.presets[presetId];
       if (cfg) {
+        state.importedConfig = null;
+        state.redactPiiTouched = false;
         applyConfigToForm(cfg);
       }
     });
@@ -1653,7 +1896,10 @@
       byId("export-menu").open = false;
       downloadEndpoint(
         "/api/export/csv",
-        { redact_pii: byId("export-redact-pii").checked },
+        {
+          redact_pii: byId("export-redact-pii").checked,
+          state_version: state.resultVersion,
+        },
         "conciliacao-lastro.csv"
       );
     });
@@ -1662,7 +1908,14 @@
       byId("export-menu").open = false;
       try {
         const full = collectConfigPayload(true);
-        downloadEndpoint("/api/export/decisions", full.decisions, "decisions.json");
+        downloadEndpoint(
+          "/api/export/decisions",
+          {
+            decisions: full.decisions,
+            state_version: state.resultVersion,
+          },
+          "decisions.json"
+        );
       } catch (err) {
         showAlert("Falha ao exportar JSON", err.message, false);
       }

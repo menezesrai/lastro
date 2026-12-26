@@ -852,6 +852,7 @@ class ReconciliationPipeline:
             right=sorted_right,
             left_source_sha256=left_source_sha256,
             right_source_sha256=right_source_sha256,
+            manual_decisions=manual_decisions,
         )
         metrics = _compute_metrics(
             left_total=len(sorted_left),

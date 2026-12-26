@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from lastro.domain._validation import require_non_empty_str, require_sha256_hex
+from lastro.domain._validation import require_non_empty_str, require_sha256_hex, require_strict_int
 from lastro.domain.errors import ConfigurationError
 from lastro.domain.records import Side
 
@@ -37,6 +37,7 @@ class ManualConfirmOverride:
     left_ids: tuple[str, ...]
     right_ids: tuple[str, ...]
     fee_rule_name: str | None = None
+    fee_amount_minor: int | None = None
     reason: str = ""
     reviewer: str = ""
 
@@ -54,6 +55,8 @@ class ManualConfirmOverride:
             )
         if self.fee_rule_name is not None:
             require_non_empty_str(self.fee_rule_name, "fee_rule_name")
+        if self.fee_amount_minor is not None:
+            require_strict_int(self.fee_amount_minor, "fee_amount_minor")
         if not isinstance(self.reason, str):
             raise TypeError(f"reason must be str, got {type(self.reason).__name__}")
         if not isinstance(self.reviewer, str):

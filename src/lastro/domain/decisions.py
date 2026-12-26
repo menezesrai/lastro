@@ -65,6 +65,8 @@ class AuditMetadata:
     left_source_sha256: str
     right_source_sha256: str
     seed: int
+    manual_decisions_hash: str | None = None
+    manual_overrides_count: int = 0
 
     def __post_init__(self) -> None:
         require_non_empty_str(self.engine_version, "engine_version")
@@ -73,6 +75,9 @@ class AuditMetadata:
         require_sha256_hex(self.left_source_sha256, "left_source_sha256")
         require_sha256_hex(self.right_source_sha256, "right_source_sha256")
         require_strict_int(self.seed, "seed")
+        if self.manual_decisions_hash is not None:
+            require_sha256_hex(self.manual_decisions_hash, "manual_decisions_hash")
+        require_strict_int(self.manual_overrides_count, "manual_overrides_count", minimum=0)
 
 
 @dataclass(frozen=True, slots=True)

@@ -26,7 +26,7 @@ _ALLOWED_ROOT_KEYS: frozenset[str] = frozenset(
     {"schema_version", "confirm", "acknowledge_unmatched"}
 )
 _ALLOWED_CONFIRM_KEYS: frozenset[str] = frozenset(
-    {"left_ids", "right_ids", "fee_rule_name", "reason", "reviewer"}
+    {"left_ids", "right_ids", "fee_rule_name", "fee_amount_minor", "reason", "reviewer"}
 )
 _ALLOWED_ACK_KEYS: frozenset[str] = frozenset({"side", "record_id", "reason", "reviewer"})
 
@@ -286,6 +286,21 @@ def load_manual_decisions(
                 )
             fee_rule_name = raw_fee_name.strip()
 
+        fee_amount_minor: int | None = None
+        if "fee_amount_minor" in entry and entry["fee_amount_minor"] is not None:
+            raw_fee_amount = entry["fee_amount_minor"]
+            if isinstance(raw_fee_amount, bool) or not isinstance(raw_fee_amount, int):
+                raise ConfigurationError(
+                    "confirm.fee_amount_minor must be an integer or null",
+                    code="INVALID_DECISIONS_FILE",
+                    safe_context={
+                        "section": "confirm",
+                        "field": "fee_amount_minor",
+                        "index": idx,
+                    },
+                )
+            fee_amount_minor = raw_fee_amount
+
         reason = _require_optional_str(entry, "reason", section="confirm", index=idx)
         reviewer = _require_optional_str(entry, "reviewer", section="confirm", index=idx)
         confirms.append(
@@ -293,6 +308,7 @@ def load_manual_decisions(
                 left_ids=left_ids,
                 right_ids=right_ids,
                 fee_rule_name=fee_rule_name,
+                fee_amount_minor=fee_amount_minor,
                 reason=reason,
                 reviewer=reviewer,
             )

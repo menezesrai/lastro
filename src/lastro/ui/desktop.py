@@ -213,28 +213,32 @@ class _Win32IconHelper:
 
             icon_str = str(self._icon_path)
             hicon_big = load_image(None, icon_str, _IMAGE_ICON, 32, 32, _LR_LOADFROMFILE)
+            if hicon_big:
+                with self._lock:
+                    self._handles.append(int(hicon_big))
+
             hicon_small = load_image(None, icon_str, _IMAGE_ICON, 16, 16, _LR_LOADFROMFILE)
+            if hicon_small:
+                with self._lock:
+                    self._handles.append(int(hicon_small))
 
             applied = False
-            with self._lock:
-                if hicon_big:
-                    send_message(
-                        ctypes.c_void_p(hwnd),
-                        _WM_SETICON,
-                        _ICON_BIG,
-                        int(hicon_big),
-                    )
-                    self._handles.append(int(hicon_big))
-                    applied = True
-                if hicon_small:
-                    send_message(
-                        ctypes.c_void_p(hwnd),
-                        _WM_SETICON,
-                        _ICON_SMALL,
-                        int(hicon_small),
-                    )
-                    self._handles.append(int(hicon_small))
-                    applied = True
+            if hicon_big:
+                send_message(
+                    ctypes.c_void_p(hwnd),
+                    _WM_SETICON,
+                    _ICON_BIG,
+                    int(hicon_big),
+                )
+                applied = True
+            if hicon_small:
+                send_message(
+                    ctypes.c_void_p(hwnd),
+                    _WM_SETICON,
+                    _ICON_SMALL,
+                    int(hicon_small),
+                )
+                applied = True
             return applied
         except Exception:
             return False
@@ -344,7 +348,12 @@ def run_ui_desktop(
                 "Abrindo no navegador padrão."
             )
         if fallback_to_browser:
-            browser_cfg = replace(base_cfg, window_controls=False, window_callbacks=None)
+            browser_cfg = replace(
+                base_cfg,
+                window_controls=False,
+                window_callbacks=None,
+                allow_shutdown=True,
+            )
             run_ui_server(
                 config=browser_cfg,
                 open_browser=True,
@@ -357,6 +366,7 @@ def run_ui_desktop(
     desktop_cfg = replace(base_cfg, window_controls=True)
     server = create_ui_server(config=desktop_cfg)
     icon_helper: _Win32IconHelper | None = None
+    startup_failed = False
     try:
         with open_static_asset_path("lastro.ico") as icon_path:
             resolved_icon = icon_path if icon_path.is_file() else None
@@ -411,10 +421,32 @@ def run_ui_desktop(
                 )
     except KeyboardInterrupt:
         pass
+    except Exception:
+        startup_failed = True
     finally:
         if icon_helper is not None:
             icon_helper.cleanup()
         server.close()
+
+    if startup_failed:
+        if on_fallback is not None:
+            on_fallback(
+                "Não foi possível iniciar a janela nativa do Lastro. "
+                "Abrindo no navegador padrão."
+            )
+        if fallback_to_browser:
+            browser_cfg = replace(
+                base_cfg,
+                window_controls=False,
+                window_callbacks=None,
+                allow_shutdown=True,
+            )
+            run_ui_server(
+                config=browser_cfg,
+                open_browser=True,
+                on_ready=on_ready,
+            )
+        return False
 
     return True
 

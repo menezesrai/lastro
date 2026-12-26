@@ -52,6 +52,7 @@ def render_index_html(
     session_token: str,
     version: str,
     window_controls: bool = False,
+    allow_shutdown: bool = False,
 ) -> bytes:
     """Return `index.html` with the per-session CSRF token meta tag safely injected."""
     template = _read_static_text("index.html")
@@ -60,6 +61,8 @@ def render_index_html(
     meta_tags = [f'<meta name="lastro-token" content="{safe_token}">']
     if window_controls:
         meta_tags.append('<meta name="lastro-window-controls" content="1">')
+    if allow_shutdown:
+        meta_tags.append('<meta name="lastro-allow-shutdown" content="1">')
     meta_block = "\n  ".join(meta_tags)
     rendered = template.replace(_SESSION_META_MARKER, meta_block, 1).replace(
         _VERSION_PLACEHOLDER, safe_version

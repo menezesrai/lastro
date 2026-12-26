@@ -77,6 +77,7 @@
             <span>Importar decisions.json</span>
             <input id="input-decisions" type="file" accept=".json" class="sr-only">
           </label>
+          <button type="button" id="btn-shutdown-server" class="btn-ghost" hidden>Encerrar</button>
           <button type="button" id="btn-close-settings" class="btn-close" aria-label="Fechar configurações">×</button>
         </div>
       </div>
@@ -114,10 +115,13 @@
             <span>Feriados BR</span>
           </label>
 
-          <label class="ctl-toggle">
-            <input id="rule-desc-tiebreak" type="checkbox">
-            <span>Desempate por texto</span>
-          </label>
+          <div class="rule-group">
+            <label class="ctl-toggle" title="Dá peso à semelhança de texto dentro da janela de datas, podendo prevalecer sobre diferença de dias.">
+              <input id="rule-desc-tiebreak" type="checkbox">
+              <span>Priorizar descrição</span>
+            </label>
+            <input id="rule-desc-weight" type="number" min="1" step="1" value="500" class="ctl-num tabular" aria-label="Peso da descrição" title="Peso numérico da descrição (padrão 500)" hidden>
+          </div>
 
           <div class="rules-bar-right">
             <button type="button" id="btn-add-fee" class="btn-seg">+ Taxa</button>

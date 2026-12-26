@@ -38,7 +38,7 @@ JsonValue: TypeAlias = JsonPrimitive | list["JsonValue"] | dict[str, "JsonValue"
 
 
 def _serialize_audit(audit: AuditMetadata, *, redact_pii: bool) -> dict[str, JsonValue]:
-    return {
+    out: dict[str, JsonValue] = {
         "config_fingerprint": _clean_sha256_metadata(
             audit.config_fingerprint, redact_pii=redact_pii
         ),
@@ -52,6 +52,14 @@ def _serialize_audit(audit: AuditMetadata, *, redact_pii: bool) -> dict[str, Jso
         "schema_version": _clean_schema_version(audit.schema_version, redact_pii=redact_pii),
         "seed": audit.seed,
     }
+    if audit.manual_decisions_hash is not None or audit.manual_overrides_count > 0:
+        out["manual_decisions_hash"] = (
+            _clean_sha256_metadata(audit.manual_decisions_hash, redact_pii=redact_pii)
+            if audit.manual_decisions_hash is not None
+            else None
+        )
+        out["manual_overrides_count"] = audit.manual_overrides_count
+    return out
 
 
 def _serialize_metrics(metrics: ReconciliationMetrics) -> dict[str, JsonValue]:

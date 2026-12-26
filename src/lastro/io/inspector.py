@@ -8,6 +8,7 @@ import io
 import re
 import unicodedata
 import zipfile
+import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,14 +37,14 @@ from lastro.io.xlsx_loader import (
     _inspect_zip_archive,
     _local_name,
     _parse_col_index,
-    _parse_shared_strings,
     _parse_workbook,
     _parse_workbook_rels,
     _stream_parse_xml_member,
     _XlsxArchiveBudget,
 )
-from lastro.security.limits import check_file_size
+from lastro.security.limits import check_file_size, check_zip_expansion
 from lastro.security.paths import resolve_safe_path
+from lastro.security.redaction import redact_text
 
 DetectedFormat = Literal["csv", "ofx", "xlsx"]
 
@@ -61,6 +62,14 @@ _DATE_LIKE_RE = re.compile(
 _NUMBER_LIKE_RE = re.compile(
     r"^[+-]?(?:R\$|\$|€|£)?\s*\d[\d.,\s]*(?:\s*[DC])?$",
     re.IGNORECASE,
+)
+_EMAIL_LIKE_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_CPF_LIKE_RE = re.compile(r"(?<!\d)\d{3}\.\d{3}\.\d{3}-\d{2}(?!\d)")
+_CNPJ_LIKE_RE = re.compile(r"(?<!\d)\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}(?!\d)")
+_LONG_DIGIT_OR_PHONE_RE = re.compile(r"(?<!\d)\d(?:[\s./()-]?\d){7,}(?!\d)")
+_NO_CONFIDENT_HEADER_WARNING = "no_confident_header_detected"
+_SHARED_STRINGS_TRUNCATED_WARNING = (
+    "Tabela sharedStrings truncada pelo limite de amostragem; revise as colunas sugeridas."
 )
 _OFX_CURDEF_RE = re.compile(r"<CURDEF>\s*([A-Za-z]{3})\b", re.IGNORECASE)
 _OFX_CURSYM_RE = re.compile(r"<CURSYM>\s*([A-Za-z]{3})\b", re.IGNORECASE)
@@ -181,6 +190,41 @@ class SourceInspection:
             "suggested_ignore_patterns": list(self.suggested_ignore_patterns),
             "warnings": list(self.warnings),
         }
+
+    def redacted(self) -> SourceInspection:
+        """Return a copy with conservative PII redaction on headers, sheet names, and warnings."""
+
+        def _clean(text: str) -> str:
+            return redact_text(text, max_len=max(120, len(text)))
+
+        def _clean_opt(text: str | None) -> str | None:
+            return None if text is None else _clean(text)
+
+        cols = self.suggested_columns
+        return SourceInspection(
+            detected_format=self.detected_format,
+            encoding=self.encoding,
+            delimiter=self.delimiter,
+            sheet_names=tuple(_clean(name) for name in self.sheet_names),
+            selected_sheet=_clean_opt(self.selected_sheet),
+            skip_rows=self.skip_rows,
+            headers=tuple(_clean(h) for h in self.headers),
+            suggested_columns=SuggestedColumnMapping(
+                date_col=_clean_opt(cols.date_col),
+                amount_col=_clean_opt(cols.amount_col),
+                credit_col=_clean_opt(cols.credit_col),
+                debit_col=_clean_opt(cols.debit_col),
+                description_col=_clean_opt(cols.description_col),
+                currency_col=_clean_opt(cols.currency_col),
+                record_id_col=_clean_opt(cols.record_id_col),
+                counterparty_col=_clean_opt(cols.counterparty_col),
+            ),
+            suggested_ignore_patterns=self.suggested_ignore_patterns,
+            ofx_version=self.ofx_version,
+            detected_currency=self.detected_currency,
+            sample_row_count=self.sample_row_count,
+            warnings=tuple(_clean(w) for w in self.warnings),
+        )
 
 
 def _fold_ascii(text: str) -> str:
@@ -448,13 +492,28 @@ def _suggest_columns_from_headers(headers: Sequence[str]) -> tuple[SuggestedColu
     return mapping, total_score
 
 
+def _looks_like_pii_cell(value: str) -> bool:
+    stripped = value.strip()
+    if not stripped:
+        return False
+    if (
+        _EMAIL_LIKE_RE.search(stripped) is not None
+        or _CPF_LIKE_RE.search(stripped) is not None
+        or _CNPJ_LIKE_RE.search(stripped) is not None
+    ):
+        return True
+    return _LONG_DIGIT_OR_PHONE_RE.search(stripped) is not None
+
+
 def _looks_like_data_cell(value: str) -> bool:
     stripped = value.strip()
     if not stripped:
         return False
     if _DATE_LIKE_RE.match(stripped) is not None:
         return True
-    return _NUMBER_LIKE_RE.match(stripped) is not None
+    if _NUMBER_LIKE_RE.match(stripped) is not None:
+        return True
+    return _looks_like_pii_cell(stripped)
 
 
 def _trim_trailing_empty(cells: Sequence[str]) -> list[str]:
@@ -474,7 +533,10 @@ def _score_header_candidate(
     if len(non_empty) < 2:
         return -1_000, SuggestedColumnMapping(), trimmed
 
-    # Reject rows with duplicate non-empty labels or mostly numeric/date data values.
+    # Reject rows containing obvious PII or transactional data values.
+    if any(_looks_like_pii_cell(cell) for cell in non_empty):
+        return -500, SuggestedColumnMapping(), trimmed
+
     unique_count = len(set(non_empty))
     duplicate_penalty = (len(non_empty) - unique_count) * 40
     data_like_count = sum(1 for cell in non_empty if _looks_like_data_cell(cell))
@@ -482,6 +544,8 @@ def _score_header_candidate(
         return -500, SuggestedColumnMapping(), trimmed
 
     mapping, kw_score = _suggest_columns_from_headers(trimmed)
+    if data_like_count > 0 and kw_score < 60:
+        return -500, SuggestedColumnMapping(), trimmed
     score = kw_score - duplicate_penalty - (data_like_count * 35)
 
     # Strong bonus for a complete date + monetary mapping
@@ -763,6 +827,10 @@ def _inspect_csv(
     best_parsed_rows: list[list[str]] = []
     best_multiple_headers = False
 
+    fallback_delim: str | None = None
+    fallback_delim_rows: list[list[str]] = []
+    fallback_delim_cols = 0
+
     for delim_order, delim in enumerate(_CSV_CANDIDATE_DELIMITERS):
         parsed_rows = _parse_csv_sample_lines(bounded_lines, delimiter=delim)
         scan_end = min(len(parsed_rows), _HEADER_SCAN_LIMIT)
@@ -771,6 +839,14 @@ def _inspect_csv(
         delim_best_headers: list[str] = []
         delim_best_mapping = SuggestedColumnMapping()
         high_score_candidates = 0
+
+        multi_col_rows = [row for row in parsed_rows if len(_trim_trailing_empty(row)) >= 2]
+        if multi_col_rows:
+            avg_cols = sum(len(_trim_trailing_empty(row)) for row in multi_col_rows)
+            if avg_cols > fallback_delim_cols:
+                fallback_delim_cols = avg_cols
+                fallback_delim = delim
+                fallback_delim_rows = parsed_rows
 
         for idx in range(scan_end):
             if not parsed_rows[idx]:
@@ -784,8 +860,8 @@ def _inspect_csv(
                 delim_best_headers = trimmed
                 delim_best_mapping = mapping
 
-        # Only consider delimiter valid if it actually split at least one row into >= 2 columns
-        if delim_best_score <= -1_000:
+        # Only accept a delimiter's header when a confident (non-negative) header row exists.
+        if delim_best_score < 0:
             continue
 
         # Deterministic tie-break: higher score wins, then candidate order (;, ,, \t, |)
@@ -802,26 +878,31 @@ def _inspect_csv(
 
     warnings: list[str] = []
     if best_delimiter is None:
-        warnings.append("Não foi possível detectar automaticamente um delimitador CSV válido.")
-        first_non_blank_idx = next(
-            (i for i, line in enumerate(bounded_lines) if line.strip()),
-            0,
-        )
-        has_first_line = first_non_blank_idx < len(bounded_lines) and bool(
-            bounded_lines[first_non_blank_idx].strip()
-        )
-        fallback_header = (bounded_lines[first_non_blank_idx].strip(),) if has_first_line else ()
-        data_count = sum(
-            1 for line in bounded_lines[first_non_blank_idx + 1 :][:sample_rows] if line.strip()
+        warnings.append(_NO_CONFIDENT_HEADER_WARNING)
+        if fallback_delim is None:
+            warnings.append("Não foi possível detectar automaticamente um delimitador CSV válido.")
+            data_count = sum(1 for line in bounded_lines[:sample_rows] if line.strip())
+        else:
+            data_count = sum(
+                1
+                for row in fallback_delim_rows[:sample_rows]
+                if row and any(cell.strip() for cell in row)
+            )
+        warnings.extend(
+            _build_column_warnings(
+                SuggestedColumnMapping(),
+                multiple_headers=False,
+                multi_currency=False,
+            )
         )
         return SourceInspection(
             detected_format="csv",
             encoding=encoding,
-            delimiter=None,
+            delimiter=fallback_delim,
             sheet_names=(),
             selected_sheet=None,
-            skip_rows=first_non_blank_idx,
-            headers=fallback_header,
+            skip_rows=0,
+            headers=(),
             suggested_columns=SuggestedColumnMapping(),
             suggested_ignore_patterns=(),
             ofx_version=None,
@@ -869,6 +950,130 @@ def _inspect_csv(
         sample_row_count=len(data_rows),
         warnings=tuple(warnings),
     )
+
+
+def _sample_xlsx_shared_strings(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    budget: _XlsxArchiveBudget,
+    max_xml_depth: int,
+    max_sample_bytes: int,
+    side: Side,
+) -> tuple[list[str], bool]:
+    """Stream-parse `xl/sharedStrings.xml` strictly bounded by `max_sample_bytes`."""
+    parser = expat.ParserCreate(namespace_separator=" ")
+    parser.buffer_text = True
+
+    def _forbid_xml_dtd(*_args: object) -> NoReturn:
+        raise InputSecurityError(
+            "Forbidden XML DTD or entity declaration in XLSX archive",
+            code="XLSX_UNSAFE_XML",
+            safe_context={"side": side.value},
+        )
+
+    parser.StartDoctypeDeclHandler = _forbid_xml_dtd
+    parser.EntityDeclHandler = _forbid_xml_dtd
+    parser.UnparsedEntityDeclHandler = _forbid_xml_dtd
+    parser.ExternalEntityRefHandler = _forbid_xml_dtd
+
+    strings: list[str] = []
+    depth = 0
+    in_si = False
+    in_t = False
+    in_rph = False
+    root_closed = False
+    chunks: list[str] = []
+
+    def _on_start(name: str, _attrs: dict[str, str]) -> None:
+        nonlocal depth, in_si, in_t, in_rph
+        depth += 1
+        if depth > max_xml_depth:
+            raise ResourceLimitError(
+                "XLSX XML nesting exceeds configured max_xml_depth",
+                code="XLSX_MAX_DEPTH_EXCEEDED",
+                safe_context={"side": side.value, "max_xml_depth": max_xml_depth},
+            )
+        tag = _local_name(name)
+        if tag == "si":
+            in_si = True
+            chunks.clear()
+        elif tag == "rPh" and in_si:
+            in_rph = True
+        elif tag == "t" and in_si and not in_rph:
+            in_t = True
+
+    def _on_end(name: str) -> None:
+        nonlocal depth, in_si, in_t, in_rph, root_closed
+        tag = _local_name(name)
+        if tag == "t":
+            in_t = False
+        elif tag == "rPh":
+            in_rph = False
+        elif tag == "si":
+            strings.append("".join(chunks))
+            chunks.clear()
+            in_si = False
+        elif tag == "sst":
+            root_closed = True
+        depth -= 1
+
+    def _on_char(text: str) -> None:
+        if in_si and in_t and not in_rph:
+            chunks.append(text)
+
+    parser.StartElementHandler = _on_start
+    parser.EndElementHandler = _on_end
+    parser.CharacterDataHandler = _on_char
+
+    entry_compress = min(info.compress_size, budget.archive_file_bytes)
+    entry_uncompressed = 0
+    was_truncated = False
+
+    try:
+        with zf.open(info, "r") as stream:
+            while entry_uncompressed < max_sample_bytes:
+                to_read = min(_STREAM_CHUNK_BYTES, max_sample_bytes - entry_uncompressed)
+                chunk = stream.read(to_read)
+                if not chunk:
+                    break
+                entry_uncompressed += len(chunk)
+                budget.total_actual_uncompressed += len(chunk)
+                check_zip_expansion(
+                    entry_compress,
+                    entry_uncompressed,
+                    max_expansion_ratio=budget.max_expansion_ratio,
+                    max_uncompressed_bytes=budget.max_uncompressed_bytes,
+                )
+                check_zip_expansion(
+                    budget.archive_file_bytes,
+                    budget.total_actual_uncompressed,
+                    max_expansion_ratio=budget.max_expansion_ratio,
+                    max_uncompressed_bytes=budget.max_uncompressed_bytes,
+                )
+                parser.Parse(chunk, False)
+
+            if entry_uncompressed >= max_sample_bytes and not root_closed:
+                was_truncated = True
+            else:
+                parser.Parse(b"", True)
+    except LastroError:
+        raise
+    except expat.ExpatError as exc:
+        if not was_truncated:
+            raise InputSecurityError(
+                "Malformed XML inside XLSX archive",
+                code="INVALID_XLSX_XML",
+                safe_context={"side": side.value},
+            ) from exc
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, RuntimeError) as exc:
+        raise InputSecurityError(
+            "Corrupted or unsupported XLSX archive stream",
+            code="INVALID_XLSX_ARCHIVE",
+            safe_context={"side": side.value},
+        ) from exc
+
+    return strings, was_truncated
 
 
 def _sample_xlsx_worksheet(
@@ -1039,26 +1244,27 @@ def _evaluate_xlsx_sheet(
             best_headers = trimmed
             best_mapping = mapping
 
-    if best_score <= -1_000:
+    if best_score < 0:
         first_excel_row, first_cells = sampled_rows[0]
         trimmed_first = _trim_trailing_empty(first_cells)
-        data_rows = just_rows[1 : 1 + sample_rows]
+        data_rows = just_rows[:sample_rows]
         sheet_score = -500 + len(trimmed_first) * 2
         return _SheetCandidate(
             name=name,
             score=sheet_score,
             skip_rows=max(0, first_excel_row - 1),
-            headers=tuple(trimmed_first),
+            headers=(),
             suggested_columns=SuggestedColumnMapping(),
             suggested_ignore_patterns=(),
             detected_currency=None,
             sample_row_count=len(data_rows),
-            warnings=tuple(
-                _build_column_warnings(
+            warnings=(
+                _NO_CONFIDENT_HEADER_WARNING,
+                *_build_column_warnings(
                     SuggestedColumnMapping(),
                     multiple_headers=False,
                     multi_currency=False,
-                )
+                ),
             ),
         )
 
@@ -1109,6 +1315,7 @@ def _inspect_xlsx(
     sheet_name: str | None,
     budgets: ResourceBudgets,
     sample_rows: int,
+    max_sample_bytes: int,
 ) -> SourceInspection:
     try:
         archive_file_bytes = resolved_path.stat().st_size
@@ -1178,10 +1385,16 @@ def _inspect_xlsx(
         )
 
         shared_strings: list[str] = []
+        shared_strings_truncated = False
         shared_info = entries.get("xl/sharedStrings.xml")
         if shared_info is not None:
-            shared_strings = _parse_shared_strings(
-                zf, shared_info, budget=budget, max_xml_depth=max_depth, side=Side.LEFT
+            shared_strings, shared_strings_truncated = _sample_xlsx_shared_strings(
+                zf,
+                shared_info,
+                budget=budget,
+                max_xml_depth=max_depth,
+                max_sample_bytes=min(max_sample_bytes, budgets.max_file_bytes),
+                side=Side.LEFT,
             )
 
         sheets_to_evaluate: list[tuple[str, str]]
@@ -1223,6 +1436,9 @@ def _inspect_xlsx(
             )
 
     best = max(candidates, key=lambda c: c.score)
+    final_warnings = best.warnings
+    if shared_strings_truncated:
+        final_warnings = (*final_warnings, _SHARED_STRINGS_TRUNCATED_WARNING)
     return SourceInspection(
         detected_format="xlsx",
         encoding="utf-8",
@@ -1236,7 +1452,7 @@ def _inspect_xlsx(
         ofx_version=None,
         detected_currency=best.detected_currency,
         sample_row_count=best.sample_row_count,
-        warnings=best.warnings,
+        warnings=final_warnings,
     )
 
 
@@ -1577,6 +1793,7 @@ def inspect_source(
             sheet_name=sheet_name,
             budgets=effective_budgets,
             sample_rows=sample_rows,
+            max_sample_bytes=max_sample_bytes,
         )
     if detected_format == "ofx":
         return _inspect_ofx(

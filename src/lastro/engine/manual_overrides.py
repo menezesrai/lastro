@@ -160,15 +160,47 @@ def resolve_manual_decisions(
                 config.fee_calculation_order,
                 config.rounding_mode,
             )
-            fee_minor = min(
-                dict.fromkeys(expected_fees),
-                key=lambda candidate_fee: (
-                    abs(left_total - right_total - candidate_fee),
-                    abs(candidate_fee),
-                    candidate_fee,
-                ),
-            )
+            unique_expected = tuple(dict.fromkeys(expected_fees))
+            if override.fee_amount_minor is not None:
+                if override.fee_amount_minor not in unique_expected:
+                    raise InputSecurityError(
+                        "Manual confirm fee_amount_minor does not match the configured fee rule",
+                        code="MANUAL_DECISION_FEE_MISMATCH",
+                        safe_context={"currency": currency.code},
+                    )
+                fee_minor = override.fee_amount_minor
+            else:
+                valid_fees = [
+                    candidate_fee
+                    for candidate_fee in unique_expected
+                    if abs(left_total - right_total - candidate_fee)
+                    <= config.tolerance.max_residual_minor
+                ]
+                if len(valid_fees) > 1:
+                    raise InputSecurityError(
+                        "Manual confirm fee direction is ambiguous within tolerance; "
+                        "specify fee_amount_minor explicitly",
+                        code="MANUAL_DECISION_AMBIGUOUS_FEE_DIRECTION",
+                        safe_context={"currency": currency.code},
+                    )
+                if len(valid_fees) == 1:
+                    fee_minor = valid_fees[0]
+                else:
+                    fee_minor = min(
+                        unique_expected,
+                        key=lambda candidate_fee: (
+                            abs(left_total - right_total - candidate_fee),
+                            abs(candidate_fee),
+                            candidate_fee,
+                        ),
+                    )
         else:
+            if override.fee_amount_minor is not None and override.fee_amount_minor != 0:
+                raise InputSecurityError(
+                    "Manual confirm specifies non-zero fee_amount_minor without fee_rule_name",
+                    code="MANUAL_DECISION_FEE_MISMATCH",
+                    safe_context={"currency": currency.code},
+                )
             fee_minor = 0
 
         residual_minor = left_total - right_total - fee_minor

@@ -69,6 +69,7 @@ from lastro.io.html_exporter import (
     _compute_financial_summary,
     format_amount_equation,
     format_minor_currency,
+    format_signed_minor_currency,
 )
 from lastro.io.inspector import SourceInspection, inspect_source
 from lastro.io.json_exporter import JsonValue
@@ -360,6 +361,7 @@ class UIServerConfig:
     max_api_json_bytes: int = _DEFAULT_MAX_API_JSON_BYTES
     window_controls: bool = False
     window_callbacks: WindowControlCallbacks | None = None
+    allow_shutdown: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.host, str) or not self.host.strip():
@@ -408,6 +410,11 @@ class UIServerConfig:
                 "window_callbacks must be WindowControlCallbacks | None, "
                 f"got {type(self.window_callbacks).__name__}"
             )
+        if not isinstance(self.allow_shutdown, bool):
+            raise TypeError(
+                "allow_shutdown must be bool, "
+                f"got {type(self.allow_shutdown).__name__}"
+            )
 
 
 @dataclass(slots=True)
@@ -423,6 +430,7 @@ class _UploadedSlot:
 
 @dataclass(frozen=True, slots=True)
 class _LastReconciliation:
+    state_version: int
     result: ReconciliationResult
     records: tuple[CanonicalRecord, ...]
     trusted_record_ids: frozenset[str]
@@ -446,10 +454,15 @@ class _UISessionState:
         self._uploaded_config: RunFileConfig | None = None
         self._uploaded_decisions: ManualDecisions | None = None
         self._last_reconciliation: _LastReconciliation | None = None
+        self._state_version: int = 0
 
     @property
     def temp_dir(self) -> Path:
         return self._temp_dir
+
+    def get_state_version(self) -> int:
+        with self._lock:
+            return self._state_version
 
     def set_slot(
         self,
@@ -457,31 +470,50 @@ class _UISessionState:
         *,
         loaded_config: RunFileConfig | None = None,
         loaded_decisions: ManualDecisions | None = None,
-    ) -> None:
-        old_path: Path | None = None
+    ) -> int:
+        paths_to_unlink: list[Path] = []
         with self._lock:
             previous = self._slots.get(slot_obj.slot)
             if previous is not None and previous.path != slot_obj.path:
-                old_path = previous.path
+                paths_to_unlink.append(previous.path)
             self._slots[slot_obj.slot] = slot_obj
-            if slot_obj.slot == "config":
+            if slot_obj.slot in {"left", "right"}:
+                self._last_reconciliation = None
+                self._uploaded_decisions = None
+                old_dec_slot = self._slots.pop("decisions", None)
+                if old_dec_slot is not None and old_dec_slot.path != slot_obj.path:
+                    paths_to_unlink.append(old_dec_slot.path)
+                self._state_version += 1
+            elif slot_obj.slot == "config":
                 self._uploaded_config = loaded_config
+                self._last_reconciliation = None
+                self._state_version += 1
             elif slot_obj.slot == "decisions":
                 self._uploaded_decisions = loaded_decisions
-        if old_path is not None:
+            version = self._state_version
+        for old_path in paths_to_unlink:
             old_path.unlink(missing_ok=True)
+        return version
 
     def get_slot(self, slot: str) -> _UploadedSlot | None:
         with self._lock:
             return self._slots.get(slot)
 
-    def update_inspection(self, slot: str, inspection: SourceInspection) -> _UploadedSlot | None:
+    def update_inspection(
+        self, slot: str, inspection: SourceInspection
+    ) -> tuple[_UploadedSlot | None, int]:
         with self._lock:
             existing = self._slots.get(slot)
             if existing is None:
-                return None
+                return None, self._state_version
             existing.inspection = inspection
-            return existing
+            self._last_reconciliation = None
+            self._state_version += 1
+            return existing, self._state_version
+
+    def get_uploaded_config(self) -> RunFileConfig | None:
+        with self._lock:
+            return self._uploaded_config
 
     def get_uploaded_decisions(self) -> ManualDecisions | None:
         with self._lock:
@@ -489,11 +521,21 @@ class _UISessionState:
 
     def set_last_reconciliation(self, snapshot: _LastReconciliation) -> None:
         with self._lock:
-            self._last_reconciliation = snapshot
+            if self._state_version == snapshot.state_version:
+                self._last_reconciliation = snapshot
 
-    def get_last_reconciliation(self) -> _LastReconciliation | None:
+    def get_valid_reconciliation(
+        self,
+        *,
+        expected_version: int | None = None,
+    ) -> _LastReconciliation | None:
         with self._lock:
-            return self._last_reconciliation
+            snap = self._last_reconciliation
+            if snap is None or snap.state_version != self._state_version:
+                return None
+            if expected_version is not None and snap.state_version != expected_version:
+                return None
+            return snap
 
     def close(self) -> None:
         with self._lock:
@@ -859,6 +901,20 @@ def _parse_decisions_payload(raw_decisions: object) -> ManualDecisions:
                 safe_context={"section": "confirm", "field": "right_ids", "index": idx},
             )
         fee_rule_name = _require_opt_str(entry, "fee_rule_name")
+        fee_amount_minor: int | None = None
+        if "fee_amount_minor" in entry and entry["fee_amount_minor"] is not None:
+            raw_fee_amt = entry["fee_amount_minor"]
+            if not is_strict_int(raw_fee_amt):
+                raise ConfigurationError(
+                    "O campo 'fee_amount_minor' da confirmação manual deve ser um inteiro.",
+                    code="INVALID_DECISIONS_FILE",
+                    safe_context={
+                        "section": "confirm",
+                        "field": "fee_amount_minor",
+                        "index": idx,
+                    },
+                )
+            fee_amount_minor = raw_fee_amt
         reason = _require_opt_str(entry, "reason", allow_empty=True) or ""
         reviewer = _require_opt_str(entry, "reviewer", allow_empty=True) or ""
         confirms.append(
@@ -866,6 +922,7 @@ def _parse_decisions_payload(raw_decisions: object) -> ManualDecisions:
                 left_ids=tuple(left_raw),
                 right_ids=tuple(right_raw),
                 fee_rule_name=fee_rule_name.strip() if fee_rule_name is not None else None,
+                fee_amount_minor=fee_amount_minor,
                 reason=reason,
                 reviewer=reviewer,
             )
@@ -934,6 +991,8 @@ def _serialize_manual_decisions(decisions: ManualDecisions) -> dict[str, JsonVal
         }
         if c.fee_rule_name is not None:
             entry["fee_rule_name"] = c.fee_rule_name
+        if c.fee_amount_minor is not None:
+            entry["fee_amount_minor"] = c.fee_amount_minor
         if c.reason:
             entry["reason"] = c.reason
         if c.reviewer:
@@ -1026,24 +1085,34 @@ def _serialize_run_file_config(cfg: RunFileConfig) -> dict[str, JsonValue]:
     return {
         "engine": cfg.engine or "global",
         "currency": cfg.currency.code if cfg.currency is not None else "BRL",
-        "timezone": cfg.timezone or "America/Sao_Paulo",
+        "timezone": cfg.timezone or "UTC",
         "permissive": cfg.permissive if cfg.permissive is not None else False,
         "no_ofx_fitid_key": cfg.no_ofx_fitid_key if cfg.no_ofx_fitid_key is not None else False,
         "allow_naive_timestamps": (
             cfg.allow_naive_timestamps if cfg.allow_naive_timestamps is not None else False
         ),
-        "days_before": cfg.days_before if cfg.days_before is not None else 0,
-        "days_after": cfg.days_after if cfg.days_after is not None else 2,
-        "calendar_mode": cfg.calendar_mode or "business",
+        "seed": cfg.seed if cfg.seed is not None else 0,
+        "days_before": cfg.days_before if cfg.days_before is not None else 1,
+        "days_after": cfg.days_after if cfg.days_after is not None else 3,
+        "calendar_mode": cfg.calendar_mode or "calendar",
         "holidays_preset": cfg.holidays_preset,
         "holidays": holidays_json,
         "max_residual_minor": cfg.max_residual_minor if cfg.max_residual_minor is not None else 0,
         "tie_epsilon": cfg.tie_epsilon if cfg.tie_epsilon is not None else 0,
         "description_weight": cfg.description_weight if cfg.description_weight is not None else 0,
+        "max_group_size": cfg.max_group_size if cfg.max_group_size is not None else 6,
+        "max_component_size": (
+            cfg.max_component_size if cfg.max_component_size is not None else 128
+        ),
+        "max_search_nodes": cfg.max_search_nodes if cfg.max_search_nodes is not None else 50_000,
+        "component_timeout_ms": (
+            cfg.component_timeout_ms if cfg.component_timeout_ms is not None else 2_000
+        ),
         "rounding": cfg.rounding or "half_up",
         "fee_order": cfg.fee_order or "before_sum",
         "fee_rules": fee_rules_json,
         "csv_delimiter": cfg.csv_delimiter or ";",
+        "overwrite": cfg.overwrite if cfg.overwrite is not None else False,
         "redact_html": cfg.redact_html if cfg.redact_html is not None else True,
         "redact_csv": cfg.redact_csv if cfg.redact_csv is not None else True,
         "redact_json": cfg.redact_json if cfg.redact_json is not None else False,
@@ -1129,16 +1198,49 @@ def _render_side_toml_lines(section: str, raw_side: object) -> list[str]:
     return lines if len(lines) > 1 else []
 
 
-def _render_toml_from_payload(payload: Mapping[str, object]) -> str:
+def _render_toml_from_payload(
+    payload: Mapping[str, object],
+    *,
+    base_config: RunFileConfig | None = None,
+) -> str:
     """Build a clean, valid `lastro.toml` document from UI form JSON."""
-    engine = _require_opt_str(payload, "engine") or "global"
+    has_base = base_config is not None
+    default_tz = (base_config.timezone or "UTC") if base_config is not None else "America/Sao_Paulo"
+    default_days_before = (
+        base_config.days_before
+        if base_config is not None and base_config.days_before is not None
+        else (1 if has_base else 0)
+    )
+    default_days_after = (
+        base_config.days_after
+        if base_config is not None and base_config.days_after is not None
+        else (3 if has_base else 2)
+    )
+    default_cal = (
+        base_config.calendar_mode
+        if base_config is not None and base_config.calendar_mode is not None
+        else ("calendar" if has_base else "business")
+    )
+
+    engine = _require_opt_str(payload, "engine") or (
+        base_config.engine
+        if base_config is not None and base_config.engine is not None
+        else "global"
+    )
     if engine not in {"global", "exact"}:
         raise ConfigurationError(
             "Motor de conciliação inválido; use 'global' ou 'exact'.",
             code="INVALID_ENGINE",
             safe_context={"field": "engine"},
         )
-    raw_currency = (_require_opt_str(payload, "currency") or "BRL").strip().upper()
+    raw_currency = (
+        _require_opt_str(payload, "currency")
+        or (
+            base_config.currency.code
+            if base_config is not None and base_config.currency is not None
+            else "BRL"
+        )
+    ).strip().upper()
     try:
         currency = CurrencyCode(raw_currency)
     except (TypeError, ValueError) as exc:
@@ -1148,62 +1250,211 @@ def _render_toml_from_payload(payload: Mapping[str, object]) -> str:
             safe_context={"field": "currency"},
         ) from exc
 
-    timezone_name = _require_opt_str(payload, "timezone") or "America/Sao_Paulo"
-    permissive = _require_bool_field(payload, "permissive", default=False)
-    no_ofx_fitid_key = _require_bool_field(payload, "no_ofx_fitid_key", default=False)
+    timezone_name = _require_opt_str(payload, "timezone") or default_tz
+    permissive = _require_bool_field(
+        payload,
+        "permissive",
+        default=(
+            bool(base_config.permissive)
+            if base_config is not None and base_config.permissive is not None
+            else False
+        ),
+    )
+    no_ofx_fitid_key = _require_bool_field(
+        payload,
+        "no_ofx_fitid_key",
+        default=(
+            bool(base_config.no_ofx_fitid_key)
+            if base_config is not None and base_config.no_ofx_fitid_key is not None
+            else False
+        ),
+    )
     allow_naive_timestamps = _require_bool_field(
-        payload, "allow_naive_timestamps", default=False
+        payload,
+        "allow_naive_timestamps",
+        default=(
+            bool(base_config.allow_naive_timestamps)
+            if base_config is not None and base_config.allow_naive_timestamps is not None
+            else False
+        ),
+    )
+    seed = _require_int_field(
+        payload,
+        "seed",
+        default=(
+            base_config.seed
+            if base_config is not None and base_config.seed is not None
+            else 0
+        ),
     )
 
-    days_before = _require_int_field(payload, "days_before", default=0, minimum=0)
-    days_after = _require_int_field(payload, "days_after", default=2, minimum=0)
-    calendar_mode = _require_opt_str(payload, "calendar_mode") or "business"
+    days_before = _require_int_field(
+        payload, "days_before", default=default_days_before, minimum=0
+    )
+    days_after = _require_int_field(
+        payload, "days_after", default=default_days_after, minimum=0
+    )
+    calendar_mode = _require_opt_str(payload, "calendar_mode") or default_cal
     if calendar_mode not in _CALENDAR_MODE_MAP:
         raise ConfigurationError(
             "Modo de calendário inválido; use 'business' ou 'calendar'.",
             code="INVALID_CALENDAR_MODE",
             safe_context={"field": "calendar_mode"},
         )
-    raw_preset = _require_opt_str(payload, "holidays_preset")
-    holidays_preset: str | None = (
-        None if (raw_preset is None or raw_preset == "none") else raw_preset
-    )
+    if "holidays_preset" in payload:
+        raw_preset = _require_opt_str(payload, "holidays_preset")
+        holidays_preset: str | None = (
+            None if (raw_preset is None or raw_preset == "none") else raw_preset
+        )
+    else:
+        holidays_preset = base_config.holidays_preset if base_config is not None else None
     if holidays_preset is not None and holidays_preset not in SUPPORTED_HOLIDAY_PRESETS:
         raise ConfigurationError(
             "Preset de feriados não suportado.",
             code="INVALID_HOLIDAYS_PRESET",
             safe_context={"field": "holidays_preset"},
         )
-    holidays = _parse_holidays_list(payload.get("holidays"))
+    if "holidays" in payload:
+        holidays = _parse_holidays_list(payload.get("holidays"))
+    elif base_config is not None and base_config.holidays is not None:
+        holidays = base_config.holidays
+    else:
+        holidays = ()
 
-    max_residual_minor = _require_int_field(payload, "max_residual_minor", default=0, minimum=0)
-    tie_epsilon = _require_int_field(payload, "tie_epsilon", default=0, minimum=0)
-    description_weight = _require_int_field(payload, "description_weight", default=0, minimum=0)
+    max_residual_minor = _require_int_field(
+        payload,
+        "max_residual_minor",
+        default=(
+            base_config.max_residual_minor
+            if base_config is not None and base_config.max_residual_minor is not None
+            else 0
+        ),
+        minimum=0,
+    )
+    tie_epsilon = _require_int_field(
+        payload,
+        "tie_epsilon",
+        default=(
+            base_config.tie_epsilon
+            if base_config is not None and base_config.tie_epsilon is not None
+            else 0
+        ),
+        minimum=0,
+    )
+    description_weight = _require_int_field(
+        payload,
+        "description_weight",
+        default=(
+            base_config.description_weight
+            if base_config is not None and base_config.description_weight is not None
+            else 0
+        ),
+        minimum=0,
+    )
+    max_group_size = _require_int_field(
+        payload,
+        "max_group_size",
+        default=(
+            base_config.max_group_size
+            if base_config is not None and base_config.max_group_size is not None
+            else 6
+        ),
+        minimum=2,
+    )
+    max_component_size = _require_int_field(
+        payload,
+        "max_component_size",
+        default=(
+            base_config.max_component_size
+            if base_config is not None and base_config.max_component_size is not None
+            else 128
+        ),
+        minimum=2,
+    )
+    max_search_nodes = _require_int_field(
+        payload,
+        "max_search_nodes",
+        default=(
+            base_config.max_search_nodes
+            if base_config is not None and base_config.max_search_nodes is not None
+            else 50_000
+        ),
+        minimum=1,
+    )
+    component_timeout_ms = _require_int_field(
+        payload,
+        "component_timeout_ms",
+        default=(
+            base_config.component_timeout_ms
+            if base_config is not None and base_config.component_timeout_ms is not None
+            else 2_000
+        ),
+        minimum=1,
+    )
 
-    rounding = _require_opt_str(payload, "rounding") or "half_up"
+    rounding = _require_opt_str(payload, "rounding") or (
+        base_config.rounding
+        if base_config is not None and base_config.rounding is not None
+        else "half_up"
+    )
     if rounding not in _ROUNDING_MAP:
         raise ConfigurationError(
             "Modo de arredondamento inválido.",
             code="INVALID_CONFIG_VALUE",
             safe_context={"field": "rounding"},
         )
-    fee_order = _require_opt_str(payload, "fee_order") or "before_sum"
+    fee_order = _require_opt_str(payload, "fee_order") or (
+        base_config.fee_order
+        if base_config is not None and base_config.fee_order is not None
+        else "before_sum"
+    )
     if fee_order not in _FEE_ORDER_MAP:
         raise ConfigurationError(
             "Ordem de cálculo de taxa inválida.",
             code="INVALID_CONFIG_VALUE",
             safe_context={"field": "fee_order"},
         )
-    fee_rules = _parse_fee_rules_list(payload.get("fee_rules"))
+    if "fee_rules" in payload:
+        fee_rules = _parse_fee_rules_list(payload.get("fee_rules"))
+    elif base_config is not None and base_config.fee_rules is not None:
+        fee_rules = base_config.fee_rules
+    else:
+        fee_rules = ()
 
-    csv_delim_raw = _require_opt_str(payload, "csv_delimiter") or ";"
+    csv_delim_raw = _require_opt_str(payload, "csv_delimiter") or (
+        base_config.csv_delimiter
+        if base_config is not None and base_config.csv_delimiter is not None
+        else ";"
+    )
     csv_delim = _parse_delimiter_value(
         csv_delim_raw, allowed=_ALLOWED_CSV_DELIMITERS, field="csv_delimiter"
     )
     if csv_delim is None:
         csv_delim = ";"
-    redact_html = _require_bool_field(payload, "redact_html", default=True)
-    redact_csv = _require_bool_field(payload, "redact_csv", default=True)
+    redact_html = _require_bool_field(
+        payload,
+        "redact_html",
+        default=(
+            base_config.redact_html
+            if base_config is not None and base_config.redact_html is not None
+            else True
+        ),
+    )
+    redact_csv = _require_bool_field(
+        payload,
+        "redact_csv",
+        default=(
+            base_config.redact_csv
+            if base_config is not None and base_config.redact_csv is not None
+            else True
+        ),
+    )
+    default_redact_json = (
+        base_config.redact_json
+        if base_config is not None and base_config.redact_json is not None
+        else redact_html
+    )
+    redact_json = _require_bool_field(payload, "redact_json", default=default_redact_json)
 
     lines: list[str] = [
         "# Configuração exportada pelo Lastro UI (app web local)",
@@ -1215,12 +1466,18 @@ def _render_toml_from_payload(payload: Mapping[str, object]) -> str:
         f"permissive = {_toml_bool(permissive)}",
         f"no_ofx_fitid_key = {_toml_bool(no_ofx_fitid_key)}",
         f"allow_naive_timestamps = {_toml_bool(allow_naive_timestamps)}",
-        "",
-        "[window]",
-        f"days_before = {days_before}",
-        f"days_after = {days_after}",
-        f"calendar_mode = {_toml_str(calendar_mode)}",
     ]
+    if seed != 0:
+        lines.append(f"seed = {seed}")
+    lines.extend(
+        [
+            "",
+            "[window]",
+            f"days_before = {days_before}",
+            f"days_after = {days_after}",
+            f"calendar_mode = {_toml_str(calendar_mode)}",
+        ]
+    )
     if holidays_preset is not None:
         lines.append(f"holidays_preset = {_toml_str(holidays_preset)}")
     if holidays:
@@ -1237,6 +1494,23 @@ def _render_toml_from_payload(payload: Mapping[str, object]) -> str:
     )
     if description_weight > 0:
         lines.extend(["", "[matching]", f"description_weight = {description_weight}"])
+
+    if (
+        max_group_size != 6
+        or max_component_size != 128
+        or max_search_nodes != 50_000
+        or component_timeout_ms != 2_000
+    ):
+        lines.extend(
+            [
+                "",
+                "[budgets]",
+                f"max_group_size = {max_group_size}",
+                f"max_component_size = {max_component_size}",
+                f"max_search_nodes = {max_search_nodes}",
+                f"component_timeout_ms = {component_timeout_ms}",
+            ]
+        )
 
     if fee_rules or fee_order != "before_sum" or rounding != "half_up":
         lines.extend(
@@ -1263,12 +1537,18 @@ def _render_toml_from_payload(payload: Mapping[str, object]) -> str:
             if rule.max_fee_minor is not None:
                 lines.append(f"max_fee_minor = {rule.max_fee_minor}")
 
-    left_lines = _render_side_toml_lines("left", payload.get("left"))
+    left_obj = payload.get("left")
+    if left_obj is None and base_config is not None:
+        left_obj = _serialize_side_file_config(base_config.left)
+    left_lines = _render_side_toml_lines("left", left_obj)
     if left_lines:
         lines.append("")
         lines.extend(left_lines)
 
-    right_lines = _render_side_toml_lines("right", payload.get("right"))
+    right_obj = payload.get("right")
+    if right_obj is None and base_config is not None:
+        right_obj = _serialize_side_file_config(base_config.right)
+    right_lines = _render_side_toml_lines("right", right_obj)
     if right_lines:
         lines.append("")
         lines.extend(right_lines)
@@ -1281,6 +1561,7 @@ def _render_toml_from_payload(payload: Mapping[str, object]) -> str:
             "overwrite = false",
             f"redact_html = {_toml_bool(redact_html)}",
             f"redact_csv = {_toml_bool(redact_csv)}",
+            f"redact_json = {_toml_bool(redact_json)}",
             f"csv_delimiter = {_toml_str(csv_delim_token)}",
             "",
         ]
@@ -1313,6 +1594,7 @@ def _load_uploaded_side(
     uploaded: _UploadedSlot,
     side: Side,
     raw_side: Mapping[str, object],
+    toml_side: SideFileConfig | None = None,
     config: ReconciliationConfig,
     default_currency: CurrencyCode,
     strict_mode: bool,
@@ -1320,12 +1602,16 @@ def _load_uploaded_side(
     allow_naive_timestamps: bool,
     temp_dir: Path,
 ) -> tuple[LoadOutput, str, bool]:
-    """Load an uploaded side file respecting user overrides and auto-inspection defaults.
+    """Load an uploaded side file respecting user overrides, imported TOML, and inspection defaults.
 
     Returns `(load_output, resolved_format, has_custom_id_col)`.
     """
     insp = uploaded.inspection
-    requested_fmt = _require_opt_str(raw_side, "format") or "auto"
+    requested_fmt = (
+        _require_opt_str(raw_side, "format")
+        or (toml_side.format if toml_side is not None and toml_side.format is not None else None)
+        or "auto"
+    )
     if requested_fmt not in {"auto", "csv", "ofx", "xlsx"}:
         raise ConfigurationError(
             "Formato de arquivo inválido.",
@@ -1345,7 +1631,9 @@ def _load_uploaded_side(
     else:
         resolved_fmt = requested_fmt
 
-    encoding_opt = _require_opt_str(raw_side, "encoding")
+    encoding_opt = _require_opt_str(raw_side, "encoding") or (
+        toml_side.encoding if toml_side is not None else None
+    )
     if encoding_opt is not None:
         _validate_encoding_name(encoding_opt, field=f"{side.value.lower()}.encoding")
 
@@ -1365,6 +1653,8 @@ def _load_uploaded_side(
     suggested = insp.suggested_columns if insp is not None else None
 
     date_col = _require_opt_str(raw_side, "date_col")
+    if date_col is None and toml_side is not None and toml_side.date_col is not None:
+        date_col = toml_side.date_col
     if date_col is None:
         date_col = (suggested.date_col if suggested is not None else None) or "date"
 
@@ -1373,6 +1663,11 @@ def _load_uploaded_side(
     explicit_credit = _require_opt_str(raw_side, "credit_col")
     explicit_debit = _require_opt_str(raw_side, "debit_col")
 
+    toml_has_split = toml_side is not None and (
+        toml_side.credit_col is not None or toml_side.debit_col is not None
+    )
+    toml_has_amount = toml_side is not None and toml_side.amount_col is not None
+
     amount_col: str | None = None
     credit_col: str | None = None
     debit_col: str | None = None
@@ -1380,12 +1675,29 @@ def _load_uploaded_side(
     if amount_mode == "credit_debit" or (
         amount_mode is None and (explicit_credit is not None or explicit_debit is not None)
     ):
-        credit_col = explicit_credit or (suggested.credit_col if suggested is not None else None)
-        debit_col = explicit_debit or (suggested.debit_col if suggested is not None else None)
-    elif amount_mode == "single" or explicit_amount is not None:
-        amount_col = explicit_amount or (suggested.amount_col if suggested is not None else None)
-        if amount_col is None:
-            amount_col = "amount"
+        credit_col = (
+            explicit_credit
+            or (toml_side.credit_col if toml_side is not None else None)
+            or (suggested.credit_col if suggested is not None else None)
+        )
+        debit_col = (
+            explicit_debit
+            or (toml_side.debit_col if toml_side is not None else None)
+            or (suggested.debit_col if suggested is not None else None)
+        )
+    elif explicit_amount is not None:
+        amount_col = explicit_amount
+    elif amount_mode == "single":
+        amount_col = (
+            (toml_side.amount_col if toml_side is not None else None)
+            or (suggested.amount_col if suggested is not None else None)
+            or "amount"
+        )
+    elif toml_has_split and toml_side is not None:
+        credit_col = toml_side.credit_col
+        debit_col = toml_side.debit_col
+    elif toml_has_amount and toml_side is not None:
+        amount_col = toml_side.amount_col
     else:
         if (
             suggested is not None
@@ -1402,25 +1714,51 @@ def _load_uploaded_side(
     if desc_explicit:
         raw_desc = _require_opt_str(raw_side, "desc_col", allow_empty=True)
         desc_col: str | None = raw_desc if (raw_desc is not None and raw_desc.strip()) else None
+    elif toml_side is not None and toml_side.desc_col is not None:
+        desc_explicit = True
+        desc_col = toml_side.desc_col if toml_side.desc_col.strip() else None
     elif suggested is not None and suggested.description_col is not None:
         desc_col = suggested.description_col
     else:
         desc_col = "description"
 
     currency_col = _require_opt_str(raw_side, "currency_col")
+    if currency_col is None and toml_side is not None and toml_side.currency_col is not None:
+        currency_col = toml_side.currency_col
     if currency_col is None and "currency_col" not in raw_side and suggested is not None:
         currency_col = suggested.currency_col
 
     id_col = _require_opt_str(raw_side, "id_col")
+    if id_col is None and toml_side is not None and toml_side.id_col is not None:
+        id_col = toml_side.id_col
     if id_col is None and "id_col" not in raw_side and suggested is not None:
         id_col = suggested.record_id_col
 
     counterparty_col = _require_opt_str(raw_side, "counterparty_col")
+    if (
+        counterparty_col is None
+        and toml_side is not None
+        and toml_side.counterparty_col is not None
+    ):
+        counterparty_col = toml_side.counterparty_col
     if counterparty_col is None and "counterparty_col" not in raw_side and suggested is not None:
         counterparty_col = suggested.counterparty_col
 
     strong_key_col = _require_opt_str(raw_side, "strong_key_col")
+    if (
+        strong_key_col is None
+        and toml_side is not None
+        and toml_side.strong_key_col is not None
+    ):
+        strong_key_col = toml_side.strong_key_col
+
     value_date_col = _require_opt_str(raw_side, "value_date_col")
+    if (
+        value_date_col is None
+        and toml_side is not None
+        and toml_side.value_date_col is not None
+    ):
+        value_date_col = toml_side.value_date_col
 
     columns = CsvColumnMapping(
         booking_date=date_col,
@@ -1435,14 +1773,30 @@ def _load_uploaded_side(
         record_id=id_col,
     )
 
-    date_fmt_key = _require_opt_str(raw_side, "date_format") or "auto"
+    date_fmt_key = (
+        _require_opt_str(raw_side, "date_format")
+        or (
+            toml_side.date_format
+            if toml_side is not None and toml_side.date_format is not None
+            else None
+        )
+        or "auto"
+    )
     if date_fmt_key not in _DATE_FORMAT_MAP:
         raise ConfigurationError(
             "Formato de data inválido.",
             code="INVALID_CONFIG_VALUE",
             safe_context={"field": f"{side.value.lower()}.date_format"},
         )
-    dec_key = _require_opt_str(raw_side, "decimal_convention") or "auto"
+    dec_key = (
+        _require_opt_str(raw_side, "decimal_convention")
+        or (
+            toml_side.decimal_convention
+            if toml_side is not None and toml_side.decimal_convention is not None
+            else None
+        )
+        or "auto"
+    )
     if dec_key not in _DECIMAL_CONVENTION_MAP:
         raise ConfigurationError(
             "Convenção decimal inválida.",
@@ -1450,7 +1804,11 @@ def _load_uploaded_side(
             safe_context={"field": f"{side.value.lower()}.decimal_convention"},
         )
 
-    default_skip = insp.skip_rows if insp is not None else 0
+    default_skip = (
+        toml_side.skip_rows
+        if toml_side is not None and toml_side.skip_rows is not None
+        else (insp.skip_rows if insp is not None else 0)
+    )
     skip_rows = _require_int_field(raw_side, "skip_rows", default=default_skip, minimum=0)
 
     if "ignore_description_patterns" in raw_side:
@@ -1458,6 +1816,8 @@ def _load_uploaded_side(
             raw_side.get("ignore_description_patterns"),
             field=f"{side.value.lower()}.ignore_description_patterns",
         )
+    elif toml_side is not None and toml_side.ignore_description_patterns is not None:
+        ignore_patterns = toml_side.ignore_description_patterns
     elif insp is not None:
         ignore_patterns = insp.suggested_ignore_patterns
     else:
@@ -1465,6 +1825,8 @@ def _load_uploaded_side(
 
     if resolved_fmt == "xlsx":
         sheet_name = _require_opt_str(raw_side, "sheet")
+        if sheet_name is None and toml_side is not None and toml_side.sheet is not None:
+            sheet_name = toml_side.sheet
         if sheet_name is None and insp is not None:
             sheet_name = insp.selected_sheet
         xlsx_opts = XlsxLoadOptions(
@@ -1503,6 +1865,8 @@ def _load_uploaded_side(
         allowed=_ALLOWED_INPUT_DELIMITERS,
         field=f"{side.value.lower()}.delimiter",
     )
+    if delimiter is None and toml_side is not None and toml_side.delimiter is not None:
+        delimiter = toml_side.delimiter
     if delimiter is None and insp is not None:
         delimiter = insp.delimiter
 
@@ -1578,6 +1942,7 @@ def _serialize_explanation_ui(exp: AmountExplanation) -> dict[str, JsonValue]:
         "left_total_formatted": format_minor_currency(exp.left_total_minor, exp.currency),
         "right_total_formatted": format_minor_currency(exp.right_total_minor, exp.currency),
         "fee_formatted": format_minor_currency(exp.fee_minor, exp.currency),
+        "fee_signed_formatted": format_signed_minor_currency(exp.fee_minor, exp.currency),
         "residual_formatted": format_minor_currency(exp.residual_minor, exp.currency),
         "equation": format_amount_equation(exp),
     }
@@ -1614,6 +1979,7 @@ def _serialize_reconciliation_response(
     result: ReconciliationResult,
     *,
     records: Sequence[CanonicalRecord],
+    state_version: int,
     left_ignored_rows: int,
     right_ignored_rows: int,
     applied_confirms: int,
@@ -1649,7 +2015,21 @@ def _serialize_reconciliation_response(
 
     metrics = result.metrics
     audit = result.audit
+    audit_payload: dict[str, JsonValue] = {
+        "engine_version": audit.engine_version,
+        "schema_version": audit.schema_version,
+        "seed": audit.seed,
+        "config_fingerprint": audit.config_fingerprint,
+        "left_source_sha256": audit.left_source_sha256,
+        "right_source_sha256": audit.right_source_sha256,
+    }
+    if audit.manual_decisions_hash is not None or audit.manual_overrides_count > 0:
+        audit_payload["manual_decisions_hash"] = audit.manual_decisions_hash
+        audit_payload["manual_overrides_count"] = audit.manual_overrides_count
+
     return {
+        "state_version": state_version,
+        "result_version": state_version,
         "summary": {
             "partial_result": bool(result.quarantined),
             "metrics": {
@@ -1680,14 +2060,7 @@ def _serialize_reconciliation_response(
             "left": left_ignored_rows,
             "right": right_ignored_rows,
         },
-        "audit": {
-            "engine_version": audit.engine_version,
-            "schema_version": audit.schema_version,
-            "seed": audit.seed,
-            "config_fingerprint": audit.config_fingerprint,
-            "left_source_sha256": audit.left_source_sha256,
-            "right_source_sha256": audit.right_source_sha256,
-        },
+        "audit": audit_payload,
     }
 
 
@@ -1726,7 +2099,15 @@ def _serialize_ambiguous_item(
 ) -> dict[str, JsonValue]:
     sorted_hyps = sorted(
         case.hypotheses,
-        key=lambda h: (h.cost_units, h.left_ids, h.right_ids, h.rule_name),
+        key=lambda h: (
+            h.cost_units,
+            h.left_ids,
+            h.right_ids,
+            h.rule_name,
+            h.explanation.fee_rule_name or "",
+            h.explanation.fee_minor,
+            h.explanation.residual_minor,
+        ),
     )
     left_recs: list[JsonValue] = [
         _serialize_local_record(record_index.get((Side.LEFT, lid)), side=Side.LEFT, record_id=lid)
@@ -1791,6 +2172,12 @@ _PT_ERROR_MESSAGES: dict[str, str] = {
     "MANUAL_DECISION_AMOUNT_MISMATCH": (
         "A revisão manual escolhida não fecha a soma exata dos valores (invariante aritmética)."
     ),
+    "MANUAL_DECISION_FEE_MISMATCH": (
+        "O valor/sinal da taxa na revisão manual não corresponde à regra de taxa configurada."
+    ),
+    "MANUAL_DECISION_AMBIGUOUS_FEE_DIRECTION": (
+        "A direção da taxa (+ ou -) é ambígua dentro da tolerância; informe fee_amount_minor."
+    ),
     "MANUAL_DECISION_CONFLICT": (
         "Conflito nas revisões manuais: um mesmo lançamento foi usado em mais de uma decisão."
     ),
@@ -1849,14 +2236,20 @@ class _LastroHTTPServer(ThreadingHTTPServer):
         config: UIServerConfig,
         session_token: str,
         session: _UISessionState,
+        on_shutdown: Callable[[], None] | None = None,
     ) -> None:
         self.ui_config = config
         self.session_token = session_token
         self.session = session
+        self._on_shutdown = on_shutdown
         self._preset_configs = _build_preset_configs()
         self._window_callbacks_lock = threading.Lock()
         self._window_callbacks: WindowControlCallbacks | None = config.window_callbacks
         super().__init__(server_address, _LastroUIRequestHandler)
+
+    def request_shutdown(self) -> None:
+        if self._on_shutdown is not None:
+            self._on_shutdown()
 
     def get_window_callbacks(self) -> WindowControlCallbacks | None:
         with self._window_callbacks_lock:
@@ -2064,6 +2457,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                     session_token=self._app_server.session_token,
                     version=__version__,
                     window_controls=self._app_server.ui_config.window_controls,
+                    allow_shutdown=self._app_server.ui_config.allow_shutdown,
                 )
                 self._send_bytes(
                     int(HTTPStatus.OK),
@@ -2109,6 +2503,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                         "preset_configs": dict(self._app_server._preset_configs),
                         "max_upload_bytes": self._app_server.ui_config.max_upload_bytes,
                         "window_controls": self._app_server.ui_config.window_controls,
+                        "allow_shutdown": self._app_server.ui_config.allow_shutdown,
                     },
                 )
                 return
@@ -2161,6 +2556,9 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                 return
             if route == "/api/export/toml":
                 self._handle_export_toml()
+                return
+            if route == "/api/shutdown":
+                self._handle_shutdown()
                 return
             if route in {
                 "/api/window/minimize",
@@ -2251,7 +2649,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                     extension=ext,
                     inspection=inspection,
                 )
-                session.set_slot(slot_obj)
+                state_version = session.set_slot(slot_obj)
                 self._send_json(
                     int(HTTPStatus.OK),
                     {
@@ -2259,6 +2657,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                         "slot": slot,
                         "display_name": display_name,
                         "size_bytes": len(body),
+                        "state_version": state_version,
                         "inspection": inspection.to_dict(),
                     },
                 )
@@ -2278,7 +2677,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                     size_bytes=len(body),
                     extension=ext,
                 )
-                session.set_slot(slot_obj, loaded_config=loaded_cfg)
+                state_version = session.set_slot(slot_obj, loaded_config=loaded_cfg)
                 self._send_json(
                     int(HTTPStatus.OK),
                     {
@@ -2286,6 +2685,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                         "slot": slot,
                         "display_name": display_name,
                         "size_bytes": len(body),
+                        "state_version": state_version,
                         "config": _serialize_run_file_config(loaded_cfg),
                     },
                 )
@@ -2304,7 +2704,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                 size_bytes=len(body),
                 extension=ext,
             )
-            session.set_slot(slot_obj, loaded_decisions=loaded_decisions)
+            state_version = session.set_slot(slot_obj, loaded_decisions=loaded_decisions)
             self._send_json(
                 int(HTTPStatus.OK),
                 {
@@ -2312,6 +2712,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                     "slot": slot,
                     "display_name": display_name,
                     "size_bytes": len(body),
+                    "state_version": state_version,
                     "confirm_matches_count": len(loaded_decisions.confirms),
                     "acknowledge_unmatched_count": len(loaded_decisions.acknowledgements),
                     "decisions": _serialize_manual_decisions(loaded_decisions),
@@ -2351,7 +2752,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
             base_dir=session.temp_dir,
             allow_symlinks=False,
         )
-        session.update_inspection(slot, inspection)
+        _, state_version = session.update_inspection(slot, inspection)
         self._send_json(
             int(HTTPStatus.OK),
             {
@@ -2359,6 +2760,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                 "slot": slot,
                 "display_name": slot_obj.display_name,
                 "size_bytes": slot_obj.size_bytes,
+                "state_version": state_version,
                 "inspection": inspection.to_dict(),
             },
         )
@@ -2372,6 +2774,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
         payload = _parse_json_object(body)
 
         session = self._app_server.session
+        run_state_version = session.get_state_version()
         left_slot = session.get_slot("left")
         right_slot = session.get_slot("right")
         if left_slot is None or right_slot is None:
@@ -2380,8 +2783,23 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                 code="MISSING_UPLOADED_FILE",
             )
 
-        engine_name = _require_opt_str(payload, "engine") or "global"
-        raw_currency = (_require_opt_str(payload, "currency") or "BRL").strip().upper()
+        ignore_uploaded = _require_bool_field(
+            payload, "ignore_uploaded_config", default=False
+        )
+        base_cfg = None if ignore_uploaded else session.get_uploaded_config()
+        has_base = base_cfg is not None
+
+        engine_name = _require_opt_str(payload, "engine") or (
+            base_cfg.engine if base_cfg is not None and base_cfg.engine is not None else "global"
+        )
+        raw_currency = (
+            _require_opt_str(payload, "currency")
+            or (
+                base_cfg.currency.code
+                if base_cfg is not None and base_cfg.currency is not None
+                else "BRL"
+            )
+        ).strip().upper()
         try:
             currency = CurrencyCode(raw_currency)
         except (TypeError, ValueError) as exc:
@@ -2391,64 +2809,189 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                 safe_context={"field": "currency"},
             ) from exc
 
-        timezone_name = _require_opt_str(payload, "timezone") or "America/Sao_Paulo"
-        days_before = _require_int_field(payload, "days_before", default=0, minimum=0)
-        days_after = _require_int_field(payload, "days_after", default=2, minimum=0)
-        calendar_mode_key = _require_opt_str(payload, "calendar_mode") or "business"
+        default_tz = (base_cfg.timezone or "UTC") if base_cfg is not None else "America/Sao_Paulo"
+        default_days_before = (
+            base_cfg.days_before
+            if base_cfg is not None and base_cfg.days_before is not None
+            else (1 if has_base else 0)
+        )
+        default_days_after = (
+            base_cfg.days_after
+            if base_cfg is not None and base_cfg.days_after is not None
+            else (3 if has_base else 2)
+        )
+        default_cal = (
+            base_cfg.calendar_mode
+            if base_cfg is not None and base_cfg.calendar_mode is not None
+            else ("calendar" if has_base else "business")
+        )
+
+        timezone_name = _require_opt_str(payload, "timezone") or default_tz
+        days_before = _require_int_field(
+            payload, "days_before", default=default_days_before, minimum=0
+        )
+        days_after = _require_int_field(
+            payload, "days_after", default=default_days_after, minimum=0
+        )
+        calendar_mode_key = _require_opt_str(payload, "calendar_mode") or default_cal
         if calendar_mode_key not in _CALENDAR_MODE_MAP:
             raise ConfigurationError(
                 "Modo de calendário inválido; use 'business' ou 'calendar'.",
                 code="INVALID_CALENDAR_MODE",
                 safe_context={"field": "calendar_mode"},
             )
-        raw_preset = _require_opt_str(payload, "holidays_preset")
-        holidays_preset: str | None = (
-            None if (raw_preset is None or raw_preset == "none") else raw_preset
-        )
-        holidays = _parse_holidays_list(payload.get("holidays"))
+        if "holidays_preset" in payload:
+            raw_preset = _require_opt_str(payload, "holidays_preset")
+            holidays_preset: str | None = (
+                None if (raw_preset is None or raw_preset == "none") else raw_preset
+            )
+        else:
+            holidays_preset = base_cfg.holidays_preset if base_cfg is not None else None
+        if "holidays" in payload:
+            holidays = _parse_holidays_list(payload.get("holidays"))
+        elif base_cfg is not None and base_cfg.holidays is not None:
+            holidays = base_cfg.holidays
+        else:
+            holidays = ()
 
         max_residual_minor = _require_int_field(
-            payload, "max_residual_minor", default=0, minimum=0
+            payload,
+            "max_residual_minor",
+            default=(
+                base_cfg.max_residual_minor
+                if base_cfg is not None and base_cfg.max_residual_minor is not None
+                else 0
+            ),
+            minimum=0,
         )
-        tie_epsilon = _require_int_field(payload, "tie_epsilon", default=0, minimum=0)
+        tie_epsilon = _require_int_field(
+            payload,
+            "tie_epsilon",
+            default=(
+                base_cfg.tie_epsilon
+                if base_cfg is not None and base_cfg.tie_epsilon is not None
+                else 0
+            ),
+            minimum=0,
+        )
         description_weight = _require_int_field(
-            payload, "description_weight", default=0, minimum=0
+            payload,
+            "description_weight",
+            default=(
+                base_cfg.description_weight
+                if base_cfg is not None and base_cfg.description_weight is not None
+                else 0
+            ),
+            minimum=0,
         )
-        max_group_size = _require_int_field(payload, "max_group_size", default=6, minimum=2)
+        max_group_size = _require_int_field(
+            payload,
+            "max_group_size",
+            default=(
+                base_cfg.max_group_size
+                if base_cfg is not None and base_cfg.max_group_size is not None
+                else 6
+            ),
+            minimum=2,
+        )
         max_component_size = _require_int_field(
-            payload, "max_component_size", default=128, minimum=2
+            payload,
+            "max_component_size",
+            default=(
+                base_cfg.max_component_size
+                if base_cfg is not None and base_cfg.max_component_size is not None
+                else 128
+            ),
+            minimum=2,
         )
         max_search_nodes = _require_int_field(
-            payload, "max_search_nodes", default=50_000, minimum=1
+            payload,
+            "max_search_nodes",
+            default=(
+                base_cfg.max_search_nodes
+                if base_cfg is not None and base_cfg.max_search_nodes is not None
+                else 50_000
+            ),
+            minimum=1,
         )
         component_timeout_ms = _require_int_field(
-            payload, "component_timeout_ms", default=2_000, minimum=1
+            payload,
+            "component_timeout_ms",
+            default=(
+                base_cfg.component_timeout_ms
+                if base_cfg is not None and base_cfg.component_timeout_ms is not None
+                else 2_000
+            ),
+            minimum=1,
         )
 
-        rounding_key = _require_opt_str(payload, "rounding") or "half_up"
+        rounding_key = _require_opt_str(payload, "rounding") or (
+            base_cfg.rounding
+            if base_cfg is not None and base_cfg.rounding is not None
+            else "half_up"
+        )
         if rounding_key not in _ROUNDING_MAP:
             raise ConfigurationError(
                 "Modo de arredondamento inválido.",
                 code="INVALID_CONFIG_VALUE",
                 safe_context={"field": "rounding"},
             )
-        fee_order_key = _require_opt_str(payload, "fee_order") or "before_sum"
+        fee_order_key = _require_opt_str(payload, "fee_order") or (
+            base_cfg.fee_order
+            if base_cfg is not None and base_cfg.fee_order is not None
+            else "before_sum"
+        )
         if fee_order_key not in _FEE_ORDER_MAP:
             raise ConfigurationError(
                 "Ordem de cálculo de taxa inválida.",
                 code="INVALID_CONFIG_VALUE",
                 safe_context={"field": "fee_order"},
             )
-        fee_rules = _parse_fee_rules_list(payload.get("fee_rules"))
+        if "fee_rules" in payload:
+            fee_rules = _parse_fee_rules_list(payload.get("fee_rules"))
+        elif base_cfg is not None and base_cfg.fee_rules is not None:
+            fee_rules = base_cfg.fee_rules
+        else:
+            fee_rules = ()
 
-        permissive = _require_bool_field(payload, "permissive", default=False)
-        no_ofx_fitid_key = _require_bool_field(payload, "no_ofx_fitid_key", default=False)
-        allow_naive_timestamps = _require_bool_field(
-            payload, "allow_naive_timestamps", default=False
+        permissive = _require_bool_field(
+            payload,
+            "permissive",
+            default=(
+                bool(base_cfg.permissive)
+                if base_cfg is not None and base_cfg.permissive is not None
+                else False
+            ),
         )
-        seed = _require_int_field(payload, "seed", default=0)
+        no_ofx_fitid_key = _require_bool_field(
+            payload,
+            "no_ofx_fitid_key",
+            default=(
+                bool(base_cfg.no_ofx_fitid_key)
+                if base_cfg is not None and base_cfg.no_ofx_fitid_key is not None
+                else False
+            ),
+        )
+        allow_naive_timestamps = _require_bool_field(
+            payload,
+            "allow_naive_timestamps",
+            default=(
+                bool(base_cfg.allow_naive_timestamps)
+                if base_cfg is not None and base_cfg.allow_naive_timestamps is not None
+                else False
+            ),
+        )
+        seed = _require_int_field(
+            payload,
+            "seed",
+            default=(base_cfg.seed if base_cfg is not None and base_cfg.seed is not None else 0),
+        )
 
-        csv_delim_raw = _require_opt_str(payload, "csv_delimiter") or ";"
+        csv_delim_raw = _require_opt_str(payload, "csv_delimiter") or (
+            base_cfg.csv_delimiter
+            if base_cfg is not None and base_cfg.csv_delimiter is not None
+            else ";"
+        )
         csv_delimiter = _parse_delimiter_value(
             csv_delim_raw, allowed=_ALLOWED_CSV_DELIMITERS, field="csv_delimiter"
         )
@@ -2497,6 +3040,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
             uploaded=left_slot,
             side=Side.LEFT,
             raw_side=raw_left,
+            toml_side=base_cfg.left if base_cfg is not None else None,
             config=config,
             default_currency=currency,
             strict_mode=strict_mode,
@@ -2508,6 +3052,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
             uploaded=right_slot,
             side=Side.RIGHT,
             raw_side=raw_right,
+            toml_side=base_cfg.right if base_cfg is not None else None,
             config=config,
             default_currency=currency,
             strict_mode=strict_mode,
@@ -2550,6 +3095,7 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
         )
 
         snapshot = _LastReconciliation(
+            state_version=run_state_version,
             result=result,
             records=all_records,
             trusted_record_ids=frozenset(trusted_ids),
@@ -2565,12 +3111,44 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
         response_payload = _serialize_reconciliation_response(
             result,
             records=all_records,
+            state_version=run_state_version,
             left_ignored_rows=left_load.ignored_rows,
             right_ignored_rows=right_load.ignored_rows,
             applied_confirms=applied_confirms,
             applied_acks=applied_acks,
         )
         self._send_json(int(HTTPStatus.OK), response_payload)
+
+    def _extract_expected_state_version(self, payload: Mapping[str, object]) -> int | None:
+        raw_ver = payload.get("state_version")
+        if raw_ver is None:
+            raw_ver = payload.get("result_version")
+        if raw_ver is None:
+            return None
+        if not is_strict_int(raw_ver) or raw_ver < 0:
+            raise ConfigurationError(
+                "state_version deve ser um inteiro não negativo.",
+                code="INVALID_CONFIG_VALUE",
+                safe_context={"field": "state_version"},
+            )
+        return raw_ver
+
+    def _require_current_snapshot(
+        self, payload: Mapping[str, object]
+    ) -> _LastReconciliation | None:
+        expected_version = self._extract_expected_state_version(payload)
+        snapshot = self._app_server.session.get_valid_reconciliation(
+            expected_version=expected_version
+        )
+        if snapshot is None:
+            self._send_error_json(
+                int(HTTPStatus.CONFLICT),
+                "STALE_RECONCILIATION_RESULT",
+                "Nenhum resultado atual disponível para os arquivos carregados. "
+                "Execute a conciliação novamente antes de exportar.",
+            )
+            return None
+        return snapshot
 
     def _handle_export_html(self) -> None:
         body = self._read_bounded_body(
@@ -2581,12 +3159,9 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
         payload = _parse_json_object(body)
         redact_pii = _require_bool_field(payload, "redact_pii", default=True)
 
-        snapshot = self._app_server.session.get_last_reconciliation()
+        snapshot = self._require_current_snapshot(payload)
         if snapshot is None:
-            raise InputSecurityError(
-                "Execute uma conciliação antes de baixar o relatório HTML.",
-                code="NO_RECONCILIATION_RESULT",
-            )
+            return
 
         html_text = HtmlResultExporter(
             HtmlExportOptions(
@@ -2612,12 +3187,9 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
         payload = _parse_json_object(body)
         redact_pii = _require_bool_field(payload, "redact_pii", default=True)
 
-        snapshot = self._app_server.session.get_last_reconciliation()
+        snapshot = self._require_current_snapshot(payload)
         if snapshot is None:
-            raise InputSecurityError(
-                "Execute uma conciliação antes de baixar o arquivo CSV.",
-                code="NO_RECONCILIATION_RESULT",
-            )
+            return
 
         raw_delim = _require_opt_str(payload, "delimiter")
         delimiter = (
@@ -2653,6 +3225,10 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         payload = _parse_json_object(body)
+        snapshot = self._require_current_snapshot(payload)
+        if snapshot is None:
+            return
+
         decisions_obj: object = payload.get("decisions") if "decisions" in payload else payload
         parsed = _parse_decisions_payload(decisions_obj)
         canonical = _serialize_manual_decisions(parsed)
@@ -2684,7 +3260,11 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         payload = _parse_json_object(body)
-        toml_text = _render_toml_from_payload(payload)
+        ignore_uploaded = _require_bool_field(
+            payload, "ignore_uploaded_config", default=False
+        )
+        base_cfg = None if ignore_uploaded else self._app_server.session.get_uploaded_config()
+        toml_text = _render_toml_from_payload(payload, base_config=base_cfg)
         toml_bytes = toml_text.encode("utf-8")
 
         temp_dir = self._app_server.session.temp_dir
@@ -2703,6 +3283,24 @@ class _LastroUIRequestHandler(BaseHTTPRequestHandler):
                 "Content-Disposition": 'attachment; filename="lastro.toml"',
             },
         )
+
+    def _handle_shutdown(self) -> None:
+        if self.headers.get("Content-Length") is not None:
+            drained = self._read_bounded_body(max_bytes=4_096)
+            if drained is None:
+                return
+
+        if not self._app_server.ui_config.allow_shutdown:
+            self._send_error_json(
+                int(HTTPStatus.NOT_FOUND),
+                "SHUTDOWN_DISABLED",
+                "Encerramento remoto pela interface não está ativo nesta sessão.",
+            )
+            return
+
+        self._send_json(int(HTTPStatus.OK), {"ok": True})
+        self.wfile.flush()
+        self._app_server.request_shutdown()
 
     def _handle_window_action(self, route: str) -> None:
         if self.headers.get("Content-Length") is not None:
@@ -2745,7 +3343,10 @@ class LastroUIServer:
         self._config = resolved_cfg
         self._session_token = secrets.token_urlsafe(32)
         self._session = _UISessionState()
+        self._close_lock = threading.Lock()
         self._closed = False
+        self._serving_sync = False
+        self._shutdown_requested = False
         self._thread: threading.Thread | None = None
 
         server_cls = _LastroIPv6HTTPServer if resolved_cfg.host == "::1" else _LastroHTTPServer
@@ -2755,6 +3356,7 @@ class LastroUIServer:
                 resolved_cfg,
                 self._session_token,
                 self._session,
+                on_shutdown=self.request_shutdown,
             )
         except Exception:
             self._session.close()
@@ -2807,13 +3409,37 @@ class LastroUIServer:
 
     def serve_forever(self) -> None:
         """Serve HTTP requests synchronously until interrupted or shut down."""
-        self._httpd.serve_forever(poll_interval=0.2)
+        self._serving_sync = True
+        try:
+            self._httpd.serve_forever(poll_interval=0.2)
+        finally:
+            self._serving_sync = False
+
+    def request_shutdown(self) -> None:
+        """Initiate clean asynchronous server shutdown and temporary directory cleanup."""
+        with self._close_lock:
+            if self._shutdown_requested or self._closed:
+                return
+            self._shutdown_requested = True
+
+        def _do_shutdown() -> None:
+            if self._serving_sync:
+                self._httpd.shutdown()
+            else:
+                self.close()
+
+        threading.Thread(
+            target=_do_shutdown,
+            name="lastro-ui-shutdown",
+            daemon=True,
+        ).start()
 
     def close(self) -> None:
         """Shut down the HTTP server and remove the isolated session temporary directory."""
-        if self._closed:
-            return
-        self._closed = True
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
         try:
             if self._thread is not None and self._thread.is_alive():
                 self._httpd.shutdown()

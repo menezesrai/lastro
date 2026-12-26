@@ -1712,7 +1712,7 @@ def _handle_inspect(args: argparse.Namespace) -> int:
         sheet_name=args.sheet,
         base_dir=args.base_dir,
         allow_symlinks=False,
-    )
+    ).redacted()
     if args.as_json:
         rendered = json.dumps(
             inspection.to_dict(),
@@ -1747,7 +1747,12 @@ def _handle_init(args: argparse.Namespace) -> int:
 
 
 def _handle_ui(args: argparse.Namespace) -> int:
-    config = UIServerConfig(host=args.host, port=args.port)
+    is_frozen = bool(getattr(sys, "frozen", False))
+    config = UIServerConfig(
+        host=args.host,
+        port=args.port,
+        allow_shutdown=is_frozen,
+    )
 
     def _announce_server(url: str) -> None:
         sys.stdout.write(

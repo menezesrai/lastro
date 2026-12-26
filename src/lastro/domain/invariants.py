@@ -599,7 +599,9 @@ def _verify_component_scopes(
             budget_exceeded_left_ids.update(case.left_ids)
             budget_exceeded_right_ids.update(case.right_ids)
 
-    authorized_manual_sigs: set[tuple[frozenset[str], frozenset[str], str | None]] = set()
+    authorized_manual_sigs: set[tuple[frozenset[str], frozenset[str], str | None, int | None]] = (
+        set()
+    )
     if manual_decisions is not None:
         for override in manual_decisions.confirms:
             authorized_manual_sigs.add(
@@ -607,18 +609,26 @@ def _verify_component_scopes(
                     frozenset(override.left_ids),
                     frozenset(override.right_ids),
                     override.fee_rule_name,
+                    override.fee_amount_minor,
                 )
             )
 
     for decision in result.confirmed:
         decision_fp = fingerprint_identifier(decision.decision_id)
         if decision.rule_name == "manual_override" and authorized_manual_sigs:
-            manual_sig = (
+            exact_sig = (
                 frozenset(decision.left_ids),
                 frozenset(decision.right_ids),
                 decision.explanation.fee_rule_name,
+                decision.explanation.fee_minor,
             )
-            if manual_sig in authorized_manual_sigs:
+            wildcard_fee_sig = (
+                frozenset(decision.left_ids),
+                frozenset(decision.right_ids),
+                decision.explanation.fee_rule_name,
+                None,
+            )
+            if exact_sig in authorized_manual_sigs or wildcard_fee_sig in authorized_manual_sigs:
                 if any(lid in left_to_comp for lid in decision.left_ids) or any(
                     rid in right_to_comp for rid in decision.right_ids
                 ):
