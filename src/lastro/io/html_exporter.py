@@ -1209,24 +1209,31 @@ def _render_static_fallback_sections(
 
 _CSS = """
 :root {
-  --bg: #111214;
-  --surface: #16181c;
-  --surface-ctl: #15171b;
-  --hover: #1b1d22;
-  --border-bar: #22242a;
-  --border-grid: #23262d;
-  --border: #26282e;
-  --border-ctl: #2b2e36;
-  --text: #f0f2f5;
-  --text-2: #8b909a;
-  --text-3: #636872;
-  --seg-active-bg: #252e3c;
-  --seg-active-border: #6b88ad;
-  --seg-active-text: #f5f7fa;
-  --primary-bg: #f3f4f6;
+  --bg: #141414;
+  --surface: #1c1c1c;
+  --surface-sub: #191919;
+  --surface-input: #212121;
+  --surface-ctl: #1c1c1c;
+  --hover: #242424;
+  --hover-ctl: #262626;
+  --hover-alt: #2a2a2a;
+  --row-selected: #2a2a2a;
+  --border-bar: #262626;
+  --border-grid: #262626;
+  --border: #2e2e2e;
+  --border-ctl: #323232;
+  --border-hover: #3e3e3e;
+  --text: #f0f0f0;
+  --text-2: #999999;
+  --text-3: #6b6b6b;
+  --seg-active-bg: #2e2e2e;
+  --seg-active-border: #525252;
+  --seg-active-text: #f5f5f5;
+  --focus: #737373;
+  --primary-bg: #ededed;
   --primary-hover: #ffffff;
-  --primary-text: #111214;
-  --warn: #e5a93c;
+  --primary-text: #141414;
+  --warn: #d99b38;
   --neg: #e06c53;
   --radius: 7px;
 }
@@ -1258,7 +1265,7 @@ body {
 }
 .topbar {
   height: 56px;
-  background: var(--bg);
+  background: var(--surface);
   border-bottom: 1px solid var(--border-bar);
   flex-shrink: 0;
 }
@@ -1375,16 +1382,16 @@ body {
   font-family: inherit;
   font-size: 14px;
 }
-.search-input::placeholder { color: var(--text-2); }
-.search-input:hover { border-bottom-color: var(--border-grid); }
-.search-input:focus { outline: none; border-bottom-color: var(--seg-active-border); }
+.search-input::placeholder { color: var(--text-3); }
+.search-input:hover { border-bottom-color: var(--border-ctl); }
+.search-input:focus { outline: none; border-bottom-color: var(--focus); }
 .review-input::placeholder,
 .reason-input::placeholder { color: var(--text-3); }
 .review-input:focus-visible,
 .reason-input:focus-visible,
 button:focus-visible,
 summary:focus-visible {
-  outline: 1px solid var(--seg-active-border);
+  outline: 1px solid var(--focus);
   outline-offset: 2px;
 }
 .tabs { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -1404,9 +1411,11 @@ summary:focus-visible {
   white-space: nowrap;
 }
 .tab-btn:hover,
-.btn-seg:hover:not(:disabled) { background: var(--hover); }
+.btn-seg:hover:not(:disabled) { background: var(--hover-ctl); border-color: var(--border-hover); }
 .tab-btn.is-active,
-.btn-seg.is-selected {
+.tab-btn.is-active:hover,
+.btn-seg.is-selected,
+.btn-seg.is-selected:hover:not(:disabled) {
   background: var(--seg-active-bg);
   border-color: var(--seg-active-border);
   color: var(--seg-active-text);
@@ -1430,7 +1439,7 @@ summary:focus-visible {
   justify-content: center;
   white-space: nowrap;
 }
-.btn-ghost:hover:not(:disabled) { color: var(--text); background: var(--hover); }
+.btn-ghost:hover:not(:disabled) { color: var(--text); background: var(--hover-alt); }
 .btn-ghost:disabled { opacity: 0.35; cursor: not-allowed; }
 .btn-primary {
   appearance: none;
@@ -1481,7 +1490,7 @@ summary:focus-visible {
 .data-table td:last-child { border-right: none; }
 .data-table tbody tr:last-child td { border-bottom: none; }
 .data-table th {
-  background: var(--surface);
+  background: var(--surface-sub);
   color: var(--text-2);
   font-size: 13px;
   font-weight: 500;
@@ -1528,7 +1537,7 @@ summary:focus-visible {
 .val-neg { color: var(--neg); }
 .row-case { background: var(--surface); }
 .row-hyp td { background: var(--bg); }
-.row-hyp.is-selected td { background: #18202c; }
+.row-hyp.is-selected td { background: var(--row-selected); }
 .row-hyp td:first-child { padding-left: 28px; }
 .row-action-stack {
   display: flex;
@@ -1540,9 +1549,9 @@ summary:focus-visible {
 .review-input {
   height: 30px;
   padding: 0 9px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-ctl);
   border-radius: var(--radius);
-  background: var(--bg);
+  background: var(--surface-input);
   color: var(--text);
   font-family: inherit;
   font-size: 12.5px;
@@ -1585,7 +1594,7 @@ summary:focus-visible {
   bottom: 0;
   z-index: 30;
   min-height: 64px;
-  background: var(--bg);
+  background: var(--surface);
   border-top: 1px solid var(--border-bar);
   flex-shrink: 0;
   display: flex;

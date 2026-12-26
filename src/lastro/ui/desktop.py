@@ -24,7 +24,7 @@ from lastro.ui.server import (
 _DEFAULT_WINDOW_WIDTH = 1160
 _DEFAULT_WINDOW_HEIGHT = 740
 _DEFAULT_MIN_SIZE: tuple[int, int] = (860, 560)
-_BACKGROUND_COLOR = "#111214"
+_BACKGROUND_COLOR = "#141414"
 _WINDOW_TITLE = "Lastro"
 _APP_USER_MODEL_ID = "Lastro.Desktop"
 

@@ -589,7 +589,7 @@ class TestUIServerSecurity:
         assert created_kwargs["frameless"] is True
         assert created_kwargs["easy_drag"] is False
         assert created_kwargs["resizable"] is True
-        assert created_kwargs["background_color"] == "#111214"
+        assert created_kwargs["background_color"] == "#141414"
         assert created_kwargs["width"] == 1160
         assert created_kwargs["height"] == 740
         assert created_kwargs["min_size"] == (860, 560)
@@ -874,11 +874,44 @@ class TestUIPackagingAndStdlib:
         )
         assert 'id="export-menu" class="menu-pop menu-up" hidden' in index_text
         assert 'data-tab="quarantined" hidden' in index_text
-        assert "#111214" in css_text
-        assert "#22242a" in css_text
-        assert "#23262d" in css_text
-        assert "#26282e" in css_text
-        assert "#f3f4f6" in css_text
+        for neutral_hex in (
+            "#141414",
+            "#1c1c1c",
+            "#191919",
+            "#212121",
+            "#242424",
+            "#262626",
+            "#2a2a2a",
+            "#2e2e2e",
+            "#323232",
+            "#3e3e3e",
+            "#525252",
+            "#6b6b6b",
+            "#737373",
+            "#999999",
+            "#ededed",
+            "#f0f0f0",
+            "#f5f5f5",
+        ):
+            assert neutral_hex in css_text
+        for legacy_blue_hex in (
+            "#111214",
+            "#16181c",
+            "#15171b",
+            "#17181c",
+            "#1b1d22",
+            "#22242a",
+            "#23262d",
+            "#26282e",
+            "#2b2e36",
+            "#8b909a",
+            "#636872",
+            "#252e3c",
+            "#6b88ad",
+            "#18202c",
+            "#141519",
+        ):
+            assert legacy_blue_hex not in css_text.lower()
         assert ".window-controls-sep" not in css_text
         assert ".brand-name" not in css_text
         assert ".btn-win-close:hover" in css_text

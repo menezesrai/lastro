@@ -1452,3 +1452,50 @@ class TestHtmlResultExporter:
         )
         local_embedded = _extract_embedded_json(local_html)
         assert local_embedded["has_redacted_ids"] is False
+
+    def test_html_report_uses_pure_neutral_dark_gray_palette(self) -> None:
+        left_records = (
+            CanonicalRecord("L1", Side.LEFT, Money(10_000, BRL), date(2026, 5, 10)),
+        )
+        right_records = (
+            CanonicalRecord("R1", Side.RIGHT, Money(10_000, BRL), date(2026, 5, 10)),
+        )
+        result = global_pipeline().run(left_records, right_records, ReconciliationConfig(seed=0))
+        html_doc = HtmlResultExporter(HtmlExportOptions(redact_pii=True)).render_html(
+            result, records=(*left_records, *right_records)
+        )
+
+        for neutral_hex in (
+            "#141414",
+            "#1c1c1c",
+            "#191919",
+            "#212121",
+            "#262626",
+            "#2e2e2e",
+            "#323232",
+            "#525252",
+            "#f0f0f0",
+            "#999999",
+            "#ededed",
+        ):
+            assert neutral_hex in html_doc
+
+        html_lower = html_doc.lower()
+        for legacy_blue_hex in (
+            "#111214",
+            "#16181c",
+            "#15171b",
+            "#17181c",
+            "#1b1d22",
+            "#22242a",
+            "#23262d",
+            "#26282e",
+            "#2b2e36",
+            "#8b909a",
+            "#636872",
+            "#252e3c",
+            "#6b88ad",
+            "#18202c",
+            "#141519",
+        ):
+            assert legacy_blue_hex not in html_lower
